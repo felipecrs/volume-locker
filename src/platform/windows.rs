@@ -65,7 +65,7 @@ impl SingleInstanceGuard {
         // SAFETY: CreateMutexW with no security attributes and no initial ownership
         // is a standard Win32 call. The wide_name lives on the stack for the call duration.
         let handle = unsafe { CreateMutexW(None, false, &wide_name) };
-        if handle.0.is_null() {
+        if handle.is_null() {
             return Err(windows_core::Error::from_thread().into());
         }
         // SAFETY: GetLastError retrieves the thread-local error code set by CreateMutexW.
@@ -83,7 +83,7 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        if !self._handle.0.is_null() {
+        if !self._handle.is_null() {
             // SAFETY: _handle is a valid mutex handle created in acquire().
             unsafe {
                 let _ = CloseHandle(self._handle);

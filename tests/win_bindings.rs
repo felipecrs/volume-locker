@@ -10,7 +10,7 @@ fn gen_bindings() {
 
     windows_bindgen::builder()
         .output(&temp_file)
-        .flat()
+        .full()
         .filters([
             "Windows.Win32.AUDIO_VOLUME_NOTIFICATION_DATA",
             "Windows.Win32.CloseHandle",

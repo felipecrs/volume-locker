@@ -53,7 +53,7 @@ pub unsafe trait IPolicyConfig: IUnknown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::windows::{read_prop_string, take_prop_string};
+    use crate::audio::windows::{out_interface, read_prop_string, take_prop_string};
     use crate::bindings::{
         CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IMMDeviceEnumerator,
         MMDeviceEnumerator, PKEY_Device_DeviceDesc, STGM_READ, eConsole, eRender,
@@ -72,7 +72,7 @@ mod tests {
     fn policy_config() -> IPolicyConfig {
         windows_core::init_mta().expect("should initialize COM");
         // SAFETY: COM was just initialized on this thread.
-        unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_INPROC_SERVER) }
+        unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_INPROC_SERVER as u32) }
             .expect("Windows should provide the class with this interface")
     }
 
@@ -92,14 +92,19 @@ mod tests {
         // SAFETY: COM was initialized by policy_config() and every pointer outlives its call.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER as u32)
                     .expect("should create enumerator");
-            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            let Ok(device) =
+                out_interface(|p| enumerator.GetDefaultAudioEndpoint(eRender, eConsole, p))
+            else {
                 return;
             };
-            let raw_id = device.GetId().expect("should read device ID");
-            let store = device
-                .OpenPropertyStore(STGM_READ as u32)
+            let mut raw_id = windows_core::PWSTR::null();
+            device
+                .GetId(&mut raw_id)
+                .ok()
+                .expect("should read device ID");
+            let store = out_interface(|p| device.OpenPropertyStore(STGM_READ as u32, p))
                 .expect("should open property store");
             let expected = read_prop_string(&store, &PKEY_Device_DeviceDesc);
 
