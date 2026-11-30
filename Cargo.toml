@@ -50,7 +50,7 @@ ureq = { version = "3.5.2", default-features = false, features = [
 ] }
 hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
 windows-registry = "0.100.0"
-windows-core = "0.100.0"
+windows-core = "0.101.0"
 
 [build-dependencies]
 winresource = "0.1.34"
