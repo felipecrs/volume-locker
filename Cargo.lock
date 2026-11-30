@@ -2989,7 +2989,7 @@ dependencies = [
  "ureq",
  "windows-bindgen",
  "windows-core 0.100.0",
- "windows-registry 0.100.0",
+ "windows-registry 0.101.0",
  "winresource",
 ]
 
@@ -3348,17 +3348,6 @@ dependencies = [
  "windows-link 0.2.1",
  "windows-result 0.4.1",
  "windows-strings 0.5.1",
-]
-
-[[package]]
-name = "windows-registry"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a14b75dbbc0f2bb1ebbf6dcb6dc0035ae17f10ec280045d10fa27ad8874903b2"
-dependencies = [
- "windows-link 0.100.0",
- "windows-result 0.100.0",
- "windows-strings 0.100.0",
 ]
 
 [[package]]
