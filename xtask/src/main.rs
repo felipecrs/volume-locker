@@ -24,6 +24,9 @@ const BOOT_ATTEMPTS: u32 = 3;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 const TEST_TIMEOUT: Duration = Duration::from_secs(1200);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Runs logon.ps1 from the shared folder at every logon, once the folder is reachable.
+/// UAC is off in dockur's Windows, so it runs elevated.
+const REGISTER_LOGON_SCRIPT: &str = r#"reg add HKLM\Software\Microsoft\Windows\CurrentVersion\Run /v VolumeLockerE2E /t REG_SZ /f /d "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command while (-not (Test-Path \\host.lan\Data\logon.ps1)) { Start-Sleep 2 }; & \\host.lan\Data\logon.ps1""#;
 
 fn main() -> Result {
     let mut args = env::args().skip(1);
@@ -95,6 +98,8 @@ fn e2e(test_args: &[String]) -> Result<i32> {
         storage: &storage,
         shared: &shared,
     };
+    // Served from the shared folder, so changing it doesn't need a new image.
+    fs::copy(root.join("e2e").join("logon.ps1"), vm.file("logon.ps1"))?;
 
     // To rebuild the image, delete the cache folder.
     if !linux.host_path(&format!("{storage}/windows.boot")).exists() {
@@ -103,10 +108,9 @@ fn e2e(test_args: &[String]) -> Result<i32> {
         );
         linux.cmd("rm").args(["-rf", &storage]).run()?;
         linux.cmd("mkdir").args(["-p", &storage]).run()?;
-        let oem = linux.linux_path(&root.join("e2e").join("oem"))?;
-        // Dockur copies oem/ to C:\OEM and runs install.bat at the end of setup.
-        vm.boot(&["--volume", &format!("{oem}:/oem:ro")])?;
-        // oem/logon.ps1 writes this and powers off at the first logon, since no tests are in the shared folder.
+        // Dockur runs COMMAND at the end of setup. It makes Windows run logon.ps1 at every logon.
+        vm.boot(&["--env", &format!("COMMAND={REGISTER_LOGON_SCRIPT}")])?;
+        // logon.ps1 writes this and powers off at the first logon, since no tests are in the shared folder.
         vm.wait_for_file("provisioned", INSTALL_TIMEOUT)?;
         wait_until("the VM to power off", SHUTDOWN_TIMEOUT, || {
             Ok(!vm.running()?)
@@ -227,14 +231,6 @@ impl<'a> Linux<'a> {
         match &self.wsl_root {
             Some(root) => root.join(linux_path.trim_start_matches('/')),
             None => PathBuf::from(linux_path),
-        }
-    }
-
-    /// How Linux reaches a path on this machine.
-    fn linux_path(&self, path: &Path) -> Result<String> {
-        match self.wsl_root {
-            Some(_) => Ok(self.cmd("wslpath").arg("-u").arg(path).read()?),
-            None => Ok(path.to_str().ok_or("the path is not UTF-8")?.to_owned()),
         }
     }
 }

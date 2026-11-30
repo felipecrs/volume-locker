@@ -1,7 +1,6 @@
-# Runs at each logon in the desktop session, from the Run key that install.bat adds. UAC is off, so it's elevated.
+# Windows runs this from the shared folder at each logon, in the desktop session (see the xtask).
 # Test runs put the tests in the shared folder; without them, this is the image build, so it powers off.
 $share = '\\host.lan\Data'
-while (-not (Test-Path "$share\")) { Start-Sleep 2 }
 
 if (-not (Test-Path "$share\e2e.exe")) {
     Set-Content "$share\provisioned" 'provisioned'

@@ -9,7 +9,7 @@ They are a workspace member that isn't a default member, so a plain `cargo test`
 - [dockur/windows](https://github.com/dockur/windows) runs Windows in a container, in a real console session. Audio endpoints aren't visible to desktop apps in Windows Sandbox, whose session works like a remote desktop.
 - [usbip-win2](https://github.com/vadimgrn/usbip-win2) attaches USB devices over TCP using signed drivers, so the VM doesn't need test mode. The tests install it themselves when it's missing, and start Windows Audio, which Windows Server turns off. Since every VM run starts clean, each one installs it.
 - `e2e/src/usbip.rs` is a USB/IP server inside the test process. It exports a speaker, a microphone, and a headset with both that also reports presence over HID. Tests decide what the headset reports.
-- `e2e/oem/install.bat` registers `logon.ps1` to run at every logon. It looks in a folder shared with the host. If the tests are there, it runs them and writes their output and exit code back. If not, it's building the image, so it powers off.
+- While building the image, the xtask passes dockur a `COMMAND` that makes Windows run `e2e/logon.ps1` from a folder shared with the host at every logon. The script looks in that folder. If the tests are there, it runs them and writes their output and exit code back. If not, it's building the image, so it powers off.
 - `xtask/` boots the VM with QEMU's `-snapshot`, so whatever a run writes to disk is discarded and every run starts clean.
 
 ## Running them
@@ -30,7 +30,7 @@ The task runs `cargo xtask e2e`, which builds the app and the tests, then runs t
 mise run e2e -- tray
 ```
 
-`e2e/oem/` is part of the image, so after changing it, delete the image to rebuild it.
+`logon.ps1` is copied into the shared folder on every run, so changing it doesn't need a new image.
 
 ## Adding a test
 
