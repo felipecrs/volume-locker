@@ -2,12 +2,13 @@
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
-    eConsole, eRender,
+    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
 };
+use windows_core::{GUID, HRESULT, IUnknown, PCWSTR, interface};
 
 /// Each test thread needs this once before using COM.
 pub fn init_com() {
@@ -95,6 +96,38 @@ impl Endpoint {
     pub fn set_muted(&self, muted: bool) {
         unsafe { self.volume_control().SetMute(muted, std::ptr::null()) }.expect("set the mute");
     }
+
+    /// Makes this the default for every role, as picking it in the Sound settings does.
+    pub fn make_default(&self) {
+        let id = windows::core::HSTRING::from(self.id());
+        let policy: IPolicyConfig =
+            unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
+                .expect("create the policy config");
+        for role in [eConsole, eMultimedia, eCommunications] {
+            unsafe { policy.set_default_endpoint(PCWSTR(id.as_ptr()), role) }
+                .ok()
+                .expect("set the default device");
+        }
+    }
+}
+
+const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+// Undocumented, like in the app (src/audio/windows_com_policy_config.rs). Only the position of
+// SetDefaultEndpoint (here set_default_endpoint) in the vtable matters, so the ten methods before it are placeholders.
+#[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: IUnknown {
+    fn _0(&self) -> HRESULT;
+    fn _1(&self) -> HRESULT;
+    fn _2(&self) -> HRESULT;
+    fn _3(&self) -> HRESULT;
+    fn _4(&self) -> HRESULT;
+    fn _5(&self) -> HRESULT;
+    fn _6(&self) -> HRESULT;
+    fn _7(&self) -> HRESULT;
+    fn _8(&self) -> HRESULT;
+    fn _9(&self) -> HRESULT;
+    fn set_default_endpoint(&self, device: PCWSTR, role: ERole) -> HRESULT;
 }
 
 /// The friendly name of the default device for `flow`, if there is one.

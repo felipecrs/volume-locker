@@ -44,5 +44,6 @@ Tests can change devices with `plug_in()`, `unplug()` and `report_headset_presen
 - `Menu::click()` can only click items that fit on the screen.
 - The tests match the English menu text, and the VM's language is English.
 - The base image uses a Windows evaluation licence. If tests start failing because Windows shuts itself down, rebuild the image.
+- Only one local run can go at a time, since runs share the VM's container and cache.
 - Docker in WSL only stays up while a `wsl.exe` process is open. The xtask keeps one open while it runs, but a container started by hand dies shortly after the command returns.
 - With `CI` set, `mise run e2e` runs the tests directly instead of in the VM. CI uses this on GitHub's Windows runner, which is a throwaway machine with a real desktop session. So CI covers Windows Server, while local runs cover Windows 11.

@@ -6,7 +6,7 @@ edition = "2024"
 license = "MIT"
 publish = false
 
-# Only tests/app.rs has tests, and every test executable boots the VM.
+# Only tests/app.rs has tests, so the xtask has one test executable to copy into the VM.
 [lib]
 test = false
 doctest = false
@@ -25,4 +25,5 @@ windows = { version = "0.101.0", features = [
 	"Win32_UI_Shell_PropertiesSystem",
 	"Win32_UI_WindowsAndMessaging",
 ] }
+windows-core = "0.101.0"
 windows-registry = "0.101.0"

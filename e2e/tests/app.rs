@@ -146,20 +146,21 @@ fn unmutes_a_locked_device() {
 }
 
 #[test]
-fn follows_device_order_when_a_device_is_unplugged_and_returns() {
+fn switches_to_a_preferred_device_when_it_is_plugged_in() {
     let _machine = Machine::acquire();
-    let _app = App::start(
-        "follows_device_order_when_a_device_is_unplugged_and_returns",
-        &headset_first(false),
-    );
+    // The settings need the headset's endpoint IDs, so read them while it's plugged in.
+    let settings = headset_first(false);
+    // Windows keeps a default the user picked when another device is plugged in, and the headset
+    // comes back with a different volume, so only the app can pass the checks below.
     for flow in FLOWS {
-        wait_for_default(flow, HEADSET);
-    }
-
-    unplug(HEADSET);
-    for flow in FLOWS {
+        endpoint(flow, fallback(flow)).make_default();
         wait_for_default(flow, fallback(flow));
     }
+    unplug(HEADSET);
+    let _app = App::start(
+        "switches_to_a_preferred_device_when_it_is_plugged_in",
+        &settings,
+    );
 
     plug_in(HEADSET);
     for flow in FLOWS {

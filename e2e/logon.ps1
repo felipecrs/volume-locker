@@ -17,4 +17,6 @@ $env:RUST_BACKTRACE = '1'
 $testArgs = Get-Content "$share\test-args" -TotalCount 1
 # cmd writes the output straight to a file, so processes the tests start can't hold a pipe open.
 cmd /d /c "C:\e2e\e2e.exe $testArgs > `"$share\tests.log`" 2>&1"
-Set-Content "$share\exit-code" $LASTEXITCODE
+# Written elsewhere and moved in, so the xtask never reads it half written.
+Set-Content "$share\exit-code.partial" $LASTEXITCODE
+Move-Item "$share\exit-code.partial" "$share\exit-code"

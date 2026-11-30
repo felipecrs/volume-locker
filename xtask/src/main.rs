@@ -10,8 +10,6 @@ use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 use xshell::{Cmd, Shell, cmd};
 
-// Only some of these are used here.
-#[allow(dead_code)]
 #[path = "../../e2e/src/consts.rs"]
 mod consts;
 
@@ -44,17 +42,8 @@ fn e2e(test_args: &[String]) -> Result<i32> {
     let sh = Shell::new()?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     sh.change_dir(root);
-    // The VM runs Windows on x64, so build for it from anywhere else too.
-    let target: &[&str] = if cfg!(all(windows, target_arch = "x86_64")) {
-        &[]
-    } else {
-        &["--target", "x86_64-pc-windows-msvc"]
-    };
     let app = built_executable(
-        cmd!(
-            sh,
-            "cargo build --package volume-locker --release --locked {target...}"
-        ),
+        cmd!(sh, "cargo build --package volume-locker --release --locked"),
         "VolumeLocker",
     )?;
     // CI runners are throwaway machines with a real desktop session, so the tests run there
@@ -70,12 +59,25 @@ fn e2e(test_args: &[String]) -> Result<i32> {
     let tests = built_executable(
         cmd!(
             sh,
-            "cargo test --package volume-locker-e2e --locked --no-run {target...}"
+            "cargo test --package volume-locker-e2e --locked --no-run"
         ),
         "app",
     )?;
 
     let linux = Linux::new(&sh)?;
+    // Runs share the container, its port and the cache, so only one can run at a time.
+    let filter = format!("name=^{CONTAINER}$");
+    if !linux
+        .cmd("docker")
+        .args(["ps", "--quiet", "--filter", &filter])
+        .read()?
+        .is_empty()
+    {
+        return Err(format!(
+            "Another run is using the VM. If none is, remove it with: wsl.exe docker rm --force {CONTAINER}"
+        )
+        .into());
+    }
     let cache = format!("{}/.cache/volume-locker-e2e", linux.home);
     let storage = format!("{cache}/windows");
     linux.cmd("mkdir").args(["-p", &cache]).run()?;
@@ -101,8 +103,10 @@ fn e2e(test_args: &[String]) -> Result<i32> {
     // Served from the shared folder, so changing it doesn't need a new image.
     fs::copy(root.join("e2e").join("logon.ps1"), vm.file("logon.ps1"))?;
 
-    // To rebuild the image, delete the cache folder.
-    if !linux.host_path(&format!("{storage}/windows.boot")).exists() {
+    // Written once the image is complete, so an interrupted build starts over. To rebuild the
+    // image, delete the cache folder.
+    let built = format!("{storage}/volume-locker-e2e-built");
+    if !linux.host_path(&built).exists() {
         println!(
             "Building the Windows image first, which takes 10 to 30 minutes. Watch it at http://localhost:8006"
         );
@@ -116,6 +120,7 @@ fn e2e(test_args: &[String]) -> Result<i32> {
             Ok(!vm.running()?)
         })?;
         fs::remove_file(vm.file("provisioned"))?;
+        linux.cmd("touch").arg(&built).run()?;
     }
 
     // Each run starts clean, so the tests install usbip-win2 every time. Download it only once.
@@ -127,6 +132,10 @@ fn e2e(test_args: &[String]) -> Result<i32> {
             .args(["--fail", "--location", "--silent", "--show-error"])
             .args(["--output", &partial, &consts::installer_url()])
             .run()?;
+        let sum = linux.cmd("sha256sum").arg(&partial).read()?;
+        if !sum.starts_with(consts::USBIP_SHA256) {
+            return Err(format!("The downloaded {installer} has the wrong SHA-256: {sum}").into());
+        }
         linux.cmd("mv").args([&partial, &cached_installer]).run()?;
     }
     fs::copy(linux.host_path(&cached_installer), vm.file(&installer))?;
@@ -159,7 +168,10 @@ fn e2e(test_args: &[String]) -> Result<i32> {
 
 /// Runs a cargo build and returns where it put the executable of the target named `name`.
 fn built_executable(cargo: Cmd, name: &str) -> Result<PathBuf> {
-    let messages = cargo.arg("--message-format=json").read()?;
+    // Cargo still prints compiler errors with this one.
+    let messages = cargo
+        .arg("--message-format=json-render-diagnostics")
+        .read()?;
     messages
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -182,26 +194,18 @@ fn wait_until(what: &str, timeout: Duration, mut done: impl FnMut() -> Result<bo
     Ok(())
 }
 
-/// Where Docker and the VM's files live: this machine on Linux, or WSL on Windows.
+/// WSL, where Docker and the VM's files live.
 struct Linux<'a> {
     sh: &'a Shell,
     home: String,
-    /// On Windows, how this machine reaches WSL's files.
-    wsl_root: Option<PathBuf>,
+    /// How Windows reaches WSL's files.
+    root: PathBuf,
     /// WSL powers off when its last `wsl.exe` exits, taking Docker with it.
-    _keep_alive: Option<KillOnDrop>,
+    _keep_alive: KillOnDrop,
 }
 
 impl<'a> Linux<'a> {
     fn new(sh: &'a Shell) -> Result<Self> {
-        if !cfg!(windows) {
-            return Ok(Self {
-                sh,
-                home: env::var("HOME")?,
-                wsl_root: None,
-                _keep_alive: None,
-            });
-        }
         let keep_alive = Command::new("wsl.exe")
             .args(["--exec", "sleep", "infinity"])
             .stdin(Stdio::null())
@@ -209,29 +213,22 @@ impl<'a> Linux<'a> {
         let keep_alive = KillOnDrop(keep_alive);
         let vars = cmd!(sh, "wsl.exe --exec printenv WSL_DISTRO_NAME HOME").read()?;
         let (distro, home) = vars.split_once('\n').ok_or("WSL didn't report its home")?;
-        let linux = Self {
+        Ok(Self {
             sh,
             home: home.trim().to_owned(),
-            wsl_root: Some(PathBuf::from(format!(r"\\wsl.localhost\{distro}"))),
-            _keep_alive: Some(keep_alive),
-        };
-        Ok(linux)
+            root: PathBuf::from(format!(r"\\wsl.localhost\{distro}")),
+            _keep_alive: keep_alive,
+        })
     }
 
-    /// A command that runs on the Linux side. `--exec` skips WSL's shell, which would mangle arguments.
+    /// A command that runs in WSL. `--exec` skips WSL's shell, which would mangle arguments.
     fn cmd(&self, program: &str) -> Cmd<'a> {
-        match self.wsl_root {
-            Some(_) => self.sh.cmd("wsl.exe").args(["--exec", program]),
-            None => self.sh.cmd(program),
-        }
+        self.sh.cmd("wsl.exe").args(["--exec", program])
     }
 
-    /// How this machine reaches a Linux path.
+    /// How Windows reaches a path in WSL.
     fn host_path(&self, linux_path: &str) -> PathBuf {
-        match &self.wsl_root {
-            Some(root) => root.join(linux_path.trim_start_matches('/')),
-            None => PathBuf::from(linux_path),
-        }
+        self.root.join(linux_path.trim_start_matches('/'))
     }
 }
 
