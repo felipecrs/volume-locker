@@ -53,7 +53,7 @@ fn find_visible(
             .filter_map(|i| all.GetElement(i).ok())
             .find(|e| {
                 e.CurrentName()
-                    .is_ok_and(|n| n.to_string().contains(name_part))
+                    .is_ok_and(|n| n.display().to_string().contains(name_part))
                     && e.CurrentIsOffscreen().is_ok_and(|off| !off.as_bool())
             })
     }
