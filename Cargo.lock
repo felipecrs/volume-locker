@@ -3125,9 +3125,9 @@ dependencies = [
 
 [[package]]
 name = "windows-bindgen"
-version = "0.100.0"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6bb7c22ca81c6dc1554fd328c12697b4b0ad5c45081df2c3c9a3f89cc467da2"
+checksum = "f109ab89c2a5dfd41c6daec79450f8e65c0fc8995e5d6ab3251115329e570e13"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3194,9 +3194,9 @@ dependencies = [
 
 [[package]]
 name = "windows-default"
-version = "0.100.0"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4882bb065b03115aa8891d44d076bbe843d286d8bfd0b55caaa4b049141a712"
+checksum = "086d04809212e8084a3736b19de1c1a9bcd30fbf834eb71375e1f1417201a8ea"
 
 [[package]]
 name = "windows-future"
@@ -3306,9 +3306,9 @@ checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
 name = "windows-metadata"
-version = "0.100.0"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d3a758dc1da4ae61aa7f93afbb505d564c72dd6431e513ed581377857896a72"
+checksum = "b06b04dbee535e647455a4c3c13084db6bccd737b0ba53c2a4909c979f80cc6a"
 
 [[package]]
 name = "windows-numerics"

@@ -65,4 +65,4 @@ panic = "abort"
 [dev-dependencies]
 fluent-syntax = "0.12.0"
 tempfile = "3.27.0"
-windows-bindgen = "0.100.0"
+windows-bindgen = "0.101.0"
