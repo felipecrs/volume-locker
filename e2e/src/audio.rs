@@ -8,7 +8,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
 };
-use windows_core::{GUID, HRESULT, IUnknown, PCWSTR, interface};
+use windows_core::{GUID, HRESULT, HSTRING, IUnknown, PCWSTR, interface};
 
 /// Each test thread needs this once before using COM.
 pub fn init_com() {
@@ -99,7 +99,7 @@ impl Endpoint {
 
     /// Makes this the default for every role, as picking it in the Sound settings does.
     pub fn make_default(&self) {
-        let id = windows::core::HSTRING::from(self.id());
+        let id = HSTRING::from(self.id());
         let policy: IPolicyConfig =
             unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
                 .expect("create the policy config");

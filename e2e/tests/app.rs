@@ -150,9 +150,10 @@ fn switches_to_a_preferred_device_when_it_is_plugged_in() {
     let _machine = Machine::acquire();
     // The settings need the headset's endpoint IDs, so read them while it's plugged in.
     let settings = headset_first(false);
-    // Windows keeps a default the user picked when another device is plugged in, and the headset
-    // comes back with a different volume, so only the app can pass the checks below.
+    // Windows keeps a default the user picked when another device is plugged in, so only the app
+    // can pass the checks below.
     for flow in FLOWS {
+        endpoint(flow, HEADSET).set_volume(0.25);
         endpoint(flow, fallback(flow)).make_default();
         wait_for_default(flow, fallback(flow));
     }
