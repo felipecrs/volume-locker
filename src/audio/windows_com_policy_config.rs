@@ -53,7 +53,7 @@ pub unsafe trait IPolicyConfig: IUnknown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::windows::{out_interface, read_prop_string, take_prop_string};
+    use crate::audio::windows::{out, out_interface, read_prop_string, take_prop_string};
     use crate::bindings::{
         CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IMMDeviceEnumerator,
         MMDeviceEnumerator, PKEY_Device_DeviceDesc, STGM_READ, eConsole, eRender,
@@ -99,11 +99,7 @@ mod tests {
             else {
                 return;
             };
-            let mut raw_id = windows_core::PWSTR::null();
-            device
-                .GetId(&mut raw_id)
-                .ok()
-                .expect("should read device ID");
+            let raw_id = out(|p| device.GetId(p)).expect("should read device ID");
             let store = out_interface(|p| device.OpenPropertyStore(STGM_READ as u32, p))
                 .expect("should open property store");
             let expected = read_prop_string(&store, &PKEY_Device_DeviceDesc);

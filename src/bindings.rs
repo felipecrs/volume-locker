@@ -518,6 +518,7 @@ pub const EDataFlow_enum_count: EDataFlow = 3;
 pub const ERROR_ALREADY_EXISTS: i32 = 183;
 pub type ERole = i32;
 pub const ERole_enum_count: ERole = 3;
+pub const E_POINTER: windows_core::HRESULT = windows_core::HRESULT(0x80004003_u32 as _);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FILETIME {
@@ -1590,6 +1591,7 @@ impl Default for SECURITY_ATTRIBUTES {
 }
 pub type SHORT = i16;
 pub const STGM_READ: i32 = 0;
+pub const S_OK: windows_core::HRESULT = windows_core::HRESULT(0x0_u32 as _);
 pub type UCHAR = u8;
 pub type UINT = u32;
 #[repr(C)]

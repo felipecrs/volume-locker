@@ -3,16 +3,16 @@ use super::seen_as_new::{build_fingerprint, compose_device_name};
 use super::{AudioBackend, AudioDevice, windows_com_policy_config};
 use crate::bindings::{
     AUDIO_VOLUME_NOTIFICATION_DATA, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree,
-    DEVICE_NOTIFY_CALLBACK, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, DEVICE_STATE_ACTIVE, EDataFlow,
-    ERole, HPOWERNOTIFY, IAudioEndpointVolume, IAudioEndpointVolumeCallback,
+    DEVICE_NOTIFY_CALLBACK, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, DEVICE_STATE_ACTIVE, E_POINTER,
+    EDataFlow, ERole, HPOWERNOTIFY, IAudioEndpointVolume, IAudioEndpointVolumeCallback,
     IAudioEndpointVolumeCallback_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PKEY_AudioEndpoint_FormFactor, PKEY_Device_ContainerId, PKEY_Device_DeviceDesc,
     PKEY_Device_EnumeratorName, PKEY_DeviceInterface_FriendlyName, PROPERTYKEY, PROPVARIANT,
     PropVariantClear, PropVariantToStringAlloc, PropVariantToUInt32,
-    RegisterSuspendResumeNotification, STGM_READ, UnregisterSuspendResumeNotification, VARTYPE,
-    VT_LPWSTR, eCapture, eCommunications, eConsole, eMultimedia, eRender, tagPROPVARIANT_0,
-    tagPROPVARIANT_0_0, tagPROPVARIANT_0_0_0,
+    RegisterSuspendResumeNotification, S_OK, STGM_READ, UnregisterSuspendResumeNotification,
+    VARTYPE, VT_LPWSTR, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    tagPROPVARIANT_0, tagPROPVARIANT_0_0, tagPROPVARIANT_0_0_0,
 };
 use crate::types::{
     DeviceChangeSource, DeviceFingerprint, DeviceId, DeviceRole, DeviceType, VolumeScalar,
@@ -20,10 +20,7 @@ use crate::types::{
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
-use windows_core::{HRESULT, HSTRING, Interface, PCWSTR, PWSTR, implement};
-
-const S_OK: HRESULT = HRESULT(0);
-const E_POINTER: HRESULT = HRESULT(0x8000_4003_u32 as i32);
+use windows_core::{HRESULT, HSTRING, Interface, PCWSTR, implement};
 
 /// Runs a COM call that returns its value through a trailing out-parameter.
 pub(super) fn out<T: Default>(call: impl FnOnce(*mut T) -> HRESULT) -> windows_core::Result<T> {
@@ -181,8 +178,7 @@ impl WindowsAudioDevice {
             // that is ref-counted and valid for the lifetime of the returned wrapper.
             unsafe { device.Activate(CLSCTX_INPROC_SERVER as u32, None)? };
         // SAFETY: device from IMMDeviceEnumerator; GetId returns an allocated PWSTR freed via CoTaskMemFree.
-        let mut raw_id = PWSTR::null();
-        unsafe { device.GetId(&mut raw_id).ok()? };
+        let raw_id = out(|p| unsafe { device.GetId(p) })?;
         let id_result = unsafe { raw_id.to_string() }
             .map_err(|e| anyhow::anyhow!("Invalid UTF-16 in device ID: {e}"));
         unsafe { CoTaskMemFree(raw_id.0 as _) };
@@ -547,14 +543,13 @@ pub(super) unsafe fn read_prop_string(
 
 /// Converts `prop` to a string and clears it.
 pub(super) unsafe fn take_prop_string(prop: &mut PROPVARIANT) -> Option<String> {
-    let mut pwstr = PWSTR::null();
-    let str_result = if unsafe { PropVariantToStringAlloc(&raw const *prop, &mut pwstr) }.is_ok() {
-        let s = unsafe { pwstr.to_string().ok() };
-        unsafe { CoTaskMemFree(pwstr.0.cast()) };
-        s
-    } else {
-        None
-    };
+    let str_result = out(|p| unsafe { PropVariantToStringAlloc(&raw const *prop, p) })
+        .ok()
+        .and_then(|pwstr| {
+            let s = unsafe { pwstr.to_string().ok() };
+            unsafe { CoTaskMemFree(pwstr.0.cast()) };
+            s
+        });
     let _ = unsafe { PropVariantClear(prop) };
     str_result
 }
@@ -655,6 +650,14 @@ mod tests {
             }
         });
         (count, callback)
+    }
+
+    #[test]
+    fn out_interface_rejects_failure_and_null() {
+        let failed = out_interface::<IMMDevice>(|_| E_POINTER);
+        assert_eq!(failed.unwrap_err().code(), E_POINTER);
+        let null = out_interface::<IMMDevice>(|_| S_OK);
+        assert_eq!(null.unwrap_err().code(), E_POINTER);
     }
 
     #[test]
