@@ -116,11 +116,11 @@ fn wire_event_proxies(event_loop: &tao::event_loop::EventLoop<UserEvent>) {
     TrayIconEvent::receiver();
 
     let proxy = event_loop.create_proxy();
-    MenuEvent::set_event_handler(Some(move |event| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
         if let Err(e) = proxy.send_event(UserEvent::Menu(event)) {
             log::warn!("Failed to send Menu event: {e:#}");
         }
-    }));
+    })));
     MenuEvent::receiver();
 }
 
