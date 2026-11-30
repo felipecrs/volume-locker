@@ -9,6 +9,8 @@ const USBIP_VERSION: &str = "0.9.8.1";
 
 /// Who signs usbip-win2's installers and drivers. Checking the signer instead of a hash lets
 /// Renovate update the version alone.
+// TODO: pin the installer's SHA-256 instead, with the github-release-attachments datasource and
+// extractVersion, once https://github.com/renovatebot/renovate/pull/47866 is merged and released.
 pub const USBIP_SIGNER: &str = "Cloudyne Systems (Scheibling Consulting AB)";
 
 pub fn installer_name() -> String {
