@@ -29,23 +29,27 @@ fn main() -> anyhow::Result<()> {
 
     if action == "list" {
         anyhow::ensure!(seconds.is_none(), "{}", usage());
-        let api = hidapi::HidApi::new()?;
+        use smol::stream::StreamExt;
+        let backend = async_hid::HidBackend::default();
+        let devices = smol::block_on(async {
+            anyhow::Ok(backend.enumerate().await?.collect::<Vec<_>>().await)
+        })?;
         let mut found = false;
-        for device in api.device_list().filter(|device| {
+        for device in devices.iter().filter(|device| {
             profile.matches(
-                device.vendor_id(),
-                device.product_id(),
-                device.usage_page(),
-                device.usage(),
+                device.vendor_id,
+                device.product_id,
+                device.usage_page,
+                device.usage_id,
             )
         }) {
             found = true;
+            let async_hid::DeviceId::UncPath(path) = &device.id else {
+                unreachable!("Windows devices have UNC paths")
+            };
             println!(
-                "usage={:04x}:{:04x} interface={} path={}",
-                device.usage_page(),
-                device.usage(),
-                device.interface_number(),
-                device.path().to_string_lossy()
+                "usage={:04x}:{:04x} path={path}",
+                device.usage_page, device.usage_id
             );
         }
         if !found {
