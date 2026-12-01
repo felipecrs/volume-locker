@@ -48,7 +48,8 @@ tray-icon = "0.27.0"
 ureq = { version = "3.5.2", default-features = false, features = [
 	"native-tls",
 ] }
-hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+# TODO: switch to the crates.io release once async-hid 0.6.0 is published (https://github.com/felipecrs/volume-locker/issues/200)
+async-hid = { git = "https://github.com/sidit77/async-hid", rev = "6d41d7f08c197f270e34375bb778e65206f351f6", default-features = false, features = ["win32"] }
 windows-registry = "0.101.0"
 windows-core = "0.101.0"
 

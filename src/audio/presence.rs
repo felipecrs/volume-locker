@@ -60,19 +60,22 @@ mod windows {
         HIDPP_DIRECT_DEVICE_INDEX, HIDPP_LONG_REPORT_ID, HIDPP_LONG_REPORT_LENGTH, HeadsetPresence,
         HidPresenceProfile, InitialQuery,
     };
+    use async_hid::{AsyncHidRead, AsyncHidWrite, DeviceReaderWriter, HidBackend};
     use smol::channel::{self, Receiver, Sender};
+    use smol::stream::StreamExt;
     use smol::{Task, Timer, future};
-    use std::cell::Cell;
+    use std::future::Future;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
     };
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     // Replies echo this ID; avoid the low IDs other HID++ clients are likeliest to use.
     const HIDPP_SOFTWARE_ID: u8 = 0x0b;
     // shortcut: a slower query can still route once to a dead headset, raise this if that is seen.
     const INITIAL_QUERY_WAIT: Duration = Duration::from_millis(500);
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
     const RETRY_DELAY: Duration = Duration::from_secs(2);
 
     #[derive(Debug)]
@@ -81,14 +84,12 @@ mod windows {
         Error(u8),
     }
 
-    struct HidppReader<'a> {
-        write: &'a dyn Fn(&[u8]) -> anyhow::Result<usize>,
-        read: &'a dyn Fn(&mut [u8]) -> anyhow::Result<usize>,
+    struct HidppReader<'a, D> {
+        device: &'a mut D,
         profile: HidPresenceProfile,
-        stop: &'a AtomicBool,
         state: &'a AtomicU8,
         on_change: &'a Arc<dyn Fn() + Send + Sync>,
-        discovered_index: Cell<Option<u8>>,
+        discovered_index: Option<u8>,
     }
 
     fn make_hidpp_request(
@@ -126,59 +127,70 @@ mod windows {
         None
     }
 
-    impl HidppReader<'_> {
-        fn exchange(&self, feature_index: u8, parameters: [u8; 3]) -> anyhow::Result<HidppReply> {
+    impl<D: AsyncHidRead + AsyncHidWrite> HidppReader<'_, D> {
+        async fn exchange(
+            &mut self,
+            feature_index: u8,
+            parameters: [u8; 3],
+        ) -> anyhow::Result<HidppReply> {
             let request = make_hidpp_request(feature_index, parameters);
-            let written = (self.write)(&request)?;
-            anyhow::ensure!(
-                written == request.len(),
-                "HID++ request was only partially written ({written}/{} bytes)",
-                request.len()
-            );
+            // The write is timed too: a stalled one would block the query forever.
+            // A read abandoned here is picked up by the next one, so no report is lost.
+            let reply = async {
+                self.device.write_output_report(&request).await?;
+                self.read_reply(feature_index).await
+            };
+            future::or(reply, async {
+                Timer::after(REPLY_TIMEOUT).await;
+                anyhow::bail!("No HID++ reply to feature {feature_index:#04x}")
+            })
+            .await
+        }
 
-            let deadline = Instant::now() + Duration::from_secs(2);
+        async fn read_reply(&mut self, feature_index: u8) -> anyhow::Result<HidppReply> {
             let mut report = [0; 64];
-            while !self.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                let count = (self.read)(&mut report)?;
-                if count == 0 {
-                    continue;
-                }
+            loop {
+                let count = self.device.read_input_report(&mut report).await?;
                 let bytes = &report[..count];
                 log::trace!("{}: {bytes:02x?}", self.profile.model);
-                if let Some(next) = (self.profile.decode)(bytes, self.discovered_index.get()) {
+                if let Some(next) = (self.profile.decode)(bytes, self.discovered_index) {
                     publish(self.profile.model, self.state, next, self.on_change);
                 }
                 if let Some(reply) = parse_hidpp_reply(bytes, feature_index) {
                     return Ok(reply);
                 }
             }
-            anyhow::bail!("No HID++ reply to feature {feature_index:#04x}")
         }
     }
 
-    fn query_initial_state(
+    async fn query_initial_state(
         query: InitialQuery,
-        reader: &HidppReader<'_>,
+        reader: &mut HidppReader<'_, impl AsyncHidRead + AsyncHidWrite>,
     ) -> anyhow::Result<HeadsetPresence> {
         let InitialQuery::HidppAdcMeasurement {
             feature_id,
             unavailable_error,
         } = query;
-        let feature_lookup =
-            match reader.exchange(0, [(feature_id >> 8) as u8, feature_id as u8, 0])? {
-                HidppReply::Response(report) => report,
-                HidppReply::Error(code) => {
-                    anyhow::bail!("HID++ feature lookup failed with error {code:#04x}")
-                }
-            };
+        let feature_lookup = match reader
+            .exchange(0, [(feature_id >> 8) as u8, feature_id as u8, 0])
+            .await?
+        {
+            HidppReply::Response(report) => report,
+            HidppReply::Error(code) => {
+                anyhow::bail!("HID++ feature lookup failed with error {code:#04x}")
+            }
+        };
         let feature_index = feature_lookup[4];
         anyhow::ensure!(
             feature_index != 0,
             "ADC feature {feature_id:#06x} is not exposed"
         );
-        reader.discovered_index.set(Some(feature_index));
+        reader.discovered_index = Some(feature_index);
 
-        decode_adc_reply(unavailable_error, reader.exchange(feature_index, [0; 3])?)
+        decode_adc_reply(
+            unavailable_error,
+            reader.exchange(feature_index, [0; 3]).await?,
+        )
     }
 
     fn decode_adc_reply(
@@ -197,9 +209,6 @@ mod windows {
     }
 
     pub struct HidPresenceMonitor {
-        stop: Arc<AtomicBool>,
-        /// Closed on drop, to end a retry wait early. The flag above stops the reads.
-        stop_signal: Sender<()>,
         state: Arc<AtomicU8>,
         worker: Option<Task<()>>,
     }
@@ -215,21 +224,23 @@ mod windows {
                     "HID report length must be 1–4096 bytes",
                 ));
             }
-            let stop = Arc::new(AtomicBool::new(false));
             let state = Arc::new(AtomicU8::new(HeadsetPresence::Unknown as u8));
-            let (stop_signal, stopped) = channel::bounded(1);
             let (query_done, query_finished) = channel::bounded(1);
             let listen_once = {
-                let stop = Arc::clone(&stop);
                 let state = Arc::clone(&state);
                 let on_change = Arc::clone(&on_change);
                 let query_done = query_done.clone();
-                move || listen(profile, &stop, &state, &on_change, &query_done)
+                move || {
+                    listen(
+                        profile,
+                        Arc::clone(&state),
+                        Arc::clone(&on_change),
+                        query_done.clone(),
+                    )
+                }
             };
             let worker = smol::spawn(supervise(
                 profile.model,
-                Arc::clone(&stop),
-                stopped,
                 Arc::clone(&state),
                 on_change,
                 query_done,
@@ -241,8 +252,6 @@ mod windows {
                 smol::block_on(signal_or_timeout(&query_finished, INITIAL_QUERY_WAIT));
             }
             Ok(Self {
-                stop,
-                stop_signal,
                 state,
                 worker: Some(worker),
             })
@@ -259,11 +268,9 @@ mod windows {
 
     impl Drop for HidPresenceMonitor {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            self.stop_signal.close();
-            // Awaited rather than cancelled: cancelling would leave the blocking read running.
+            // Cancelling drops a pending read, which closes the device handle.
             if let Some(worker) = self.worker.take() {
-                smol::block_on(worker);
+                smol::block_on(worker.cancel());
             }
         }
     }
@@ -281,34 +288,27 @@ mod windows {
         .await;
     }
 
-    /// Runs `listen_once` off the executor, since it holds a blocking HID read for as
-    /// long as the connection lasts, and retries until stopped.
-    async fn supervise(
+    /// Runs `listen_once` and retries until the task is cancelled.
+    async fn supervise<F: Future<Output = anyhow::Result<()>>>(
         model: &'static str,
-        stop: Arc<AtomicBool>,
-        stopped: Receiver<()>,
         state: Arc<AtomicU8>,
         on_change: Arc<dyn Fn() + Send + Sync>,
         query_done: Sender<()>,
-        listen_once: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+        listen_once: impl Fn() -> F,
     ) {
-        let listen_once = Arc::new(listen_once);
         let mut last_error = None;
-        while !stop.load(Ordering::Relaxed) {
-            let attempt = Arc::clone(&listen_once);
-            let result = smol::unblock(move || attempt()).await;
+        loop {
+            let result = listen_once().await;
             // Don't make the caller wait if listen failed before querying.
             let _ = query_done.try_send(());
             // Losing the provider is not proof that the headset turned off.
-            if !stop.load(Ordering::Relaxed) {
-                publish(model, &state, HeadsetPresence::Unknown, &on_change);
-            }
+            publish(model, &state, HeadsetPresence::Unknown, &on_change);
             if let Err(error) = result
                 && is_new_error(&mut last_error, &error)
             {
                 log::warn!("{model} presence unavailable: {error}");
             }
-            signal_or_timeout(&stopped, RETRY_DELAY).await;
+            Timer::after(RETRY_DELAY).await;
         }
     }
 
@@ -333,65 +333,68 @@ mod windows {
         }
     }
 
-    fn listen(
-        profile: HidPresenceProfile,
-        stop: &AtomicBool,
-        state: &AtomicU8,
-        on_change: &Arc<dyn Fn() + Send + Sync>,
-        query_done: &Sender<()>,
-    ) -> anyhow::Result<()> {
-        let api = hidapi::HidApi::new()?;
-        let mut candidates = api.device_list().filter(|device| {
-            profile.matches(
-                device.vendor_id(),
-                device.product_id(),
-                device.usage_page(),
-                device.usage(),
-            )
-        });
+    async fn open(profile: HidPresenceProfile) -> anyhow::Result<DeviceReaderWriter> {
+        let backend = HidBackend::default();
+        let mut candidates = backend
+            .enumerate()
+            .await?
+            .filter(|device| {
+                profile.matches(
+                    device.vendor_id,
+                    device.product_id,
+                    device.usage_page,
+                    device.usage_id,
+                )
+            })
+            .collect::<Vec<_>>()
+            .await;
         let candidate = candidates
-            .next()
+            .pop()
             .ok_or_else(|| anyhow::anyhow!("{} vendor HID interface not found", profile.model))?;
         anyhow::ensure!(
-            candidates.next().is_none(),
+            candidates.is_empty(),
             "Multiple {} HID interfaces; automatic association is ambiguous",
             profile.model
         );
-        let device = candidate.open_device(&api)?;
-        let write = |request: &[u8]| -> anyhow::Result<usize> { Ok(device.write(request)?) };
-        let read =
-            |report: &mut [u8]| -> anyhow::Result<usize> { Ok(device.read_timeout(report, 500)?) };
+        Ok(candidate.open().await?)
+    }
+
+    async fn listen(
+        profile: HidPresenceProfile,
+        state: Arc<AtomicU8>,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+        query_done: Sender<()>,
+    ) -> anyhow::Result<()> {
+        // The Win32 backend enumerates and opens synchronously.
+        let mut device = smol::unblock(move || smol::block_on(open(profile))).await?;
         let mut feature_index = None;
         if let Some(query) = profile.initial_query {
-            let reader = HidppReader {
-                write: &write,
-                read: &read,
+            let mut reader = HidppReader {
+                device: &mut device,
                 profile,
-                stop,
-                state,
-                on_change,
-                discovered_index: Cell::new(None),
+                state: &state,
+                on_change: &on_change,
+                discovered_index: None,
             };
-            match query_initial_state(query, &reader) {
-                Ok(initial_state) => publish(profile.model, state, initial_state, on_change),
+            match query_initial_state(query, &mut reader).await {
+                Ok(initial_state) => publish(profile.model, &state, initial_state, &on_change),
                 Err(error) => {
                     log::warn!("Cannot query initial {} state: {error:#}", profile.model);
                 }
             }
-            feature_index = reader.discovered_index.get();
+            feature_index = reader.discovered_index;
             let _ = query_done.try_send(());
         }
         log::info!("Listening for {} status events", profile.model);
         // After the status query on connect, monitoring only reads input reports.
-        observe_reports(profile, read, stop, state, on_change, feature_index)
+        observe_reports(profile, &mut device, &state, &on_change, feature_index).await
     }
 
-    // The transport only exposes reads. Shared by every protocol adapter and
-    // exercised with synthetic reports, timeouts and failures without hardware.
-    fn observe_reports(
+    // Shared by every protocol adapter and exercised with synthetic reports and
+    // failures without hardware. Returns only when a read fails.
+    async fn observe_reports(
         profile: HidPresenceProfile,
-        mut read: impl FnMut(&mut [u8]) -> anyhow::Result<usize>,
-        stop: &AtomicBool,
+        device: &mut impl AsyncHidRead,
         state: &AtomicU8,
         on_change: &Arc<dyn Fn() + Send + Sync>,
         feature_index: Option<u8>,
@@ -401,59 +404,87 @@ mod windows {
             "Invalid HID report length"
         );
         let mut report = vec![0_u8; profile.report_length];
-        while !stop.load(Ordering::Relaxed) {
-            let count = match read(&mut report) {
+        loop {
+            let count = match device.read_input_report(&mut report).await {
                 Ok(count) => count,
                 Err(error) => {
                     publish(profile.model, state, HeadsetPresence::Unknown, on_change);
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
-            if count == 0 {
-                continue;
-            }
-            let Some(bytes) = report.get(..count) else {
-                publish(profile.model, state, HeadsetPresence::Unknown, on_change);
-                anyhow::bail!("HID input report exceeds read buffer");
-            };
+            let bytes = &report[..count];
             log::trace!("{}: {bytes:02x?}", profile.model);
             if let Some(next) = (profile.decode)(bytes, feature_index) {
                 publish(profile.model, state, next, on_change);
             }
         }
-        Ok(())
     }
 
     #[cfg(test)]
     mod tests {
         use super::super::devices::{A50X_PROFILE, G533_PROFILE};
         use super::*;
+        use async_hid::{HidError, HidResult};
         use std::assert_matches;
-        use std::cell::RefCell;
         use std::collections::VecDeque;
         use std::sync::Mutex;
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::Instant;
+
+        /// Replays scripted reads, then waits forever like an idle device.
+        #[derive(Default)]
+        struct FakeDevice {
+            reads: VecDeque<HidResult<Vec<u8>>>,
+            written: Vec<Vec<u8>>,
+            stall_writes: bool,
+        }
+
+        impl FakeDevice {
+            fn replying(reads: impl IntoIterator<Item = HidResult<Vec<u8>>>) -> Self {
+                Self {
+                    reads: reads.into_iter().collect(),
+                    ..Self::default()
+                }
+            }
+        }
+
+        impl AsyncHidRead for FakeDevice {
+            async fn read_input_report<'a>(&'a mut self, buf: &'a mut [u8]) -> HidResult<usize> {
+                match self.reads.pop_front() {
+                    Some(report) => {
+                        let report = report?;
+                        buf[..report.len()].copy_from_slice(&report);
+                        Ok(report.len())
+                    }
+                    None => future::pending().await,
+                }
+            }
+        }
+
+        impl AsyncHidWrite for FakeDevice {
+            async fn write_output_report<'a>(&'a mut self, buf: &'a [u8]) -> HidResult<()> {
+                self.written.push(buf.to_vec());
+                if self.stall_writes {
+                    future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
 
         /// A monitor around `listen_once`, so stopping goes through the real `Drop`.
-        fn monitor_around(
-            listen_once: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+        fn monitor_around<F: Future<Output = anyhow::Result<()>> + Send + 'static>(
+            listen_once: impl Fn() -> F + Send + 'static,
         ) -> (HidPresenceMonitor, Receiver<()>) {
-            let stop = Arc::new(AtomicBool::new(false));
             let state = Arc::new(AtomicU8::new(HeadsetPresence::Available as u8));
-            let (stop_signal, stopped) = channel::bounded(1);
             let (query_done, query_finished) = channel::bounded(1);
             let worker = smol::spawn(supervise(
                 "Synthetic test device",
-                Arc::clone(&stop),
-                stopped,
                 Arc::clone(&state),
                 Arc::new(|| {}),
                 query_done,
                 listen_once,
             ));
             let monitor = HidPresenceMonitor {
-                stop,
-                stop_signal,
                 state,
                 worker: Some(worker),
             };
@@ -471,7 +502,7 @@ mod windows {
                 if attempts.len() == 2 {
                     let _ = two_attempts.try_send(());
                 }
-                anyhow::bail!("not found")
+                future::ready(Err(anyhow::anyhow!("not found")))
             });
 
             // A failure before the query must not leave the caller waiting.
@@ -490,22 +521,34 @@ mod windows {
         }
 
         #[test]
-        fn stopping_waits_for_a_blocking_read_and_keeps_the_last_state() {
+        fn stopping_drops_a_pending_read_at_once_and_keeps_the_last_state() {
+            struct Reading(Arc<AtomicBool>);
+            impl Drop for Reading {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+
             let reading = Arc::new(AtomicBool::new(false));
             let (read_started, started) = channel::bounded(1);
             let worker_reading = Arc::clone(&reading);
             let (monitor, _query_finished) = monitor_around(move || {
-                worker_reading.store(true, Ordering::SeqCst);
-                let _ = read_started.try_send(());
-                std::thread::sleep(Duration::from_millis(300));
-                worker_reading.store(false, Ordering::SeqCst);
-                Ok(())
+                let reading = Arc::clone(&worker_reading);
+                let read_started = read_started.clone();
+                async move {
+                    reading.store(true, Ordering::SeqCst);
+                    let _guard = Reading(reading);
+                    let _ = read_started.try_send(());
+                    future::pending().await
+                }
             });
             smol::block_on(started.recv()).unwrap();
 
             let state = Arc::clone(&monitor.state);
+            let stopping = Instant::now();
             drop(monitor);
 
+            assert!(stopping.elapsed() < Duration::from_secs(1));
             assert!(!reading.load(Ordering::SeqCst));
             assert_eq!(
                 state.load(Ordering::Acquire),
@@ -558,34 +601,6 @@ mod windows {
         }
 
         #[test]
-        fn timeouts_are_never_decoded_as_device_reports() {
-            let profile = HidPresenceProfile {
-                decode: |_, _| panic!("a timeout is not a report"),
-                ..A50X_PROFILE
-            };
-            let stop = AtomicBool::new(false);
-            let state = AtomicU8::new(HeadsetPresence::Unavailable as u8);
-            let callback: Arc<dyn Fn() + Send + Sync> =
-                Arc::new(|| panic!("timeout changed presence"));
-            observe_reports(
-                profile,
-                |_| {
-                    stop.store(true, Ordering::Relaxed);
-                    Ok(0)
-                },
-                &stop,
-                &state,
-                &callback,
-                None,
-            )
-            .unwrap();
-            assert_eq!(
-                state.load(Ordering::Acquire),
-                HeadsetPresence::Unavailable as u8
-            );
-        }
-
-        #[test]
         fn invalid_report_lengths_are_rejected_before_starting_a_worker() {
             for report_length in [0, 4097] {
                 let profile = HidPresenceProfile {
@@ -597,45 +612,26 @@ mod windows {
         }
 
         #[test]
-        fn timeouts_preserve_state_and_provider_failure_resets_to_unknown() {
-            let stop = AtomicBool::new(false);
+        fn duplicate_reports_notify_once_and_provider_failure_resets_to_unknown() {
             let state = AtomicU8::new(HeadsetPresence::Unknown as u8);
             let changes = Arc::new(AtomicUsize::new(0));
             let observed = Arc::clone(&changes);
             let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 observed.fetch_add(1, Ordering::Relaxed);
             });
-            let mut step = 0;
-            let result = observe_reports(
+            let unavailable = vec![2, 12, 4, 0, 19, 0, 5];
+            let mut device = FakeDevice::replying([
+                Ok(unavailable.clone()),
+                Ok(unavailable),
+                Err(HidError::Disconnected),
+            ]);
+            let result = smol::block_on(observe_reports(
                 A50X_PROFILE,
-                |buffer| {
-                    step += 1;
-                    match step {
-                        1 | 2 => {
-                            buffer[..7].copy_from_slice(&[2, 12, 4, 0, 19, 0, 5]);
-                            Ok(7)
-                        }
-                        3 => {
-                            assert_eq!(
-                                state.load(Ordering::Acquire),
-                                HeadsetPresence::Unavailable as u8
-                            );
-                            Ok(0)
-                        }
-                        _ => {
-                            assert_eq!(
-                                state.load(Ordering::Acquire),
-                                HeadsetPresence::Unavailable as u8
-                            );
-                            anyhow::bail!("disconnected")
-                        }
-                    }
-                },
-                &stop,
+                &mut device,
                 &state,
                 &callback,
                 None,
-            );
+            ));
             assert!(result.is_err());
             assert_eq!(
                 state.load(Ordering::Acquire),
@@ -666,23 +662,25 @@ mod windows {
                 decode: synthetic_decode,
                 initial_query: None,
             };
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = Arc::clone(&stop);
+            let available = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&available);
             let callback: Arc<dyn Fn() + Send + Sync> =
-                Arc::new(move || worker_stop.store(true, Ordering::Relaxed));
+                Arc::new(move || observed.store(true, Ordering::Relaxed));
             let state = AtomicU8::new(HeadsetPresence::Unknown as u8);
-            observe_reports(
-                profile,
-                |buffer| {
-                    buffer[..2].copy_from_slice(&[0x42, 1]);
-                    Ok(2)
+            let mut device = FakeDevice::replying([Ok(vec![0x42, 1])]);
+            // The idle device never answers again, so stop once the report is handled.
+            smol::block_on(future::or(
+                async {
+                    observe_reports(profile, &mut device, &state, &callback, None)
+                        .await
+                        .unwrap();
                 },
-                &stop,
-                &state,
-                &callback,
-                None,
-            )
-            .unwrap();
+                async {
+                    while !available.load(Ordering::Relaxed) {
+                        future::yield_now().await;
+                    }
+                },
+            ));
             assert_eq!(
                 state.load(Ordering::Acquire),
                 HeadsetPresence::Available as u8
@@ -729,55 +727,46 @@ mod windows {
             assert!(decode_adc_reply(0x05, HidppReply::Error(0x06)).is_err());
         }
 
-        fn hidpp_report(bytes: &[u8]) -> Vec<u8> {
+        fn hidpp_report(bytes: &[u8]) -> HidResult<Vec<u8>> {
             let mut report = vec![0; HIDPP_LONG_REPORT_LENGTH];
             report[..bytes.len()].copy_from_slice(bytes);
-            report
+            Ok(report)
         }
 
         /// Runs the G533 query against canned replies; returns the result,
         /// the written requests and the discovered feature index.
         fn run_query(
-            replies: Vec<Vec<u8>>,
-            stopped: bool,
+            replies: Vec<HidResult<Vec<u8>>>,
         ) -> (anyhow::Result<HeadsetPresence>, Vec<Vec<u8>>, Option<u8>) {
-            let replies = RefCell::new(VecDeque::from(replies));
-            let written = RefCell::new(Vec::new());
-            let write = |request: &[u8]| -> anyhow::Result<usize> {
-                written.borrow_mut().push(request.to_vec());
-                Ok(request.len())
-            };
-            let read = |buffer: &mut [u8]| -> anyhow::Result<usize> {
-                let reply = replies.borrow_mut().pop_front().expect("unexpected read");
-                buffer[..reply.len()].copy_from_slice(&reply);
-                Ok(reply.len())
-            };
-            let stop = AtomicBool::new(stopped);
+            run_query_on(FakeDevice::replying(replies))
+        }
+
+        fn run_query_on(
+            mut device: FakeDevice,
+        ) -> (anyhow::Result<HeadsetPresence>, Vec<Vec<u8>>, Option<u8>) {
             let state = AtomicU8::new(HeadsetPresence::Unknown as u8);
             let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-            let reader = HidppReader {
-                write: &write,
-                read: &read,
+            let mut reader = HidppReader {
+                device: &mut device,
                 profile: G533_PROFILE,
-                stop: &stop,
                 state: &state,
                 on_change: &callback,
-                discovered_index: Cell::new(None),
+                discovered_index: None,
             };
-            let result = query_initial_state(G533_PROFILE.initial_query.unwrap(), &reader);
-            let discovered = reader.discovered_index.get();
-            (result, written.into_inner(), discovered)
+            let result = smol::block_on(query_initial_state(
+                G533_PROFILE.initial_query.unwrap(),
+                &mut reader,
+            ));
+            let discovered = reader.discovered_index;
+            (result, device.written, discovered)
         }
 
         #[test]
         fn query_looks_up_the_feature_then_reads_status_at_the_discovered_index() {
-            let (result, written, discovered) = run_query(
-                vec![
-                    hidpp_report(&[0x11, 0xff, 0, HIDPP_SOFTWARE_ID, 9]),
-                    hidpp_report(&[0x11, 0xff, 9, HIDPP_SOFTWARE_ID, 0x0f, 0x14, 0x01]),
-                ],
-                false,
-            );
+            let (result, written, discovered) = run_query(vec![
+                hidpp_report(&[0x11, 0xff, 0, HIDPP_SOFTWARE_ID, 9]),
+                hidpp_report(&[0x11, 0xff, 9, HIDPP_SOFTWARE_ID, 0x0f, 0x14, 0x01]),
+            ]);
             assert_eq!(result.unwrap(), HeadsetPresence::Available);
             assert_eq!(discovered, Some(9));
             assert_eq!(
@@ -789,23 +778,41 @@ mod windows {
 
         #[test]
         fn query_maps_the_configured_error_to_unavailable_but_keeps_the_index() {
-            let (result, _, discovered) = run_query(
-                vec![
-                    hidpp_report(&[0x11, 0xff, 0, HIDPP_SOFTWARE_ID, 9]),
-                    hidpp_report(&[0x11, 0xff, 0xff, 9, HIDPP_SOFTWARE_ID, 0x05]),
-                ],
-                false,
-            );
+            let (result, _, discovered) = run_query(vec![
+                hidpp_report(&[0x11, 0xff, 0, HIDPP_SOFTWARE_ID, 9]),
+                hidpp_report(&[0x11, 0xff, 0xff, 9, HIDPP_SOFTWARE_ID, 0x05]),
+            ]);
             assert_eq!(result.unwrap(), HeadsetPresence::Unavailable);
             assert_eq!(discovered, Some(9));
         }
 
         #[test]
-        fn query_stops_without_reading_or_sending_more_once_stopped() {
-            let (result, written, discovered) = run_query(Vec::new(), true);
+        fn query_gives_up_when_no_reply_arrives() {
+            let waiting = Instant::now();
+            let (result, written, discovered) = run_query(Vec::new());
             assert!(result.is_err());
+            assert!(waiting.elapsed() >= REPLY_TIMEOUT);
             assert_eq!(written.len(), 1);
             assert_eq!(discovered, None);
+        }
+
+        #[test]
+        fn query_gives_up_when_the_request_write_stalls() {
+            // Fails rather than hangs if the write ever escapes the timeout again.
+            let (result, written, _) = smol::block_on(future::or(
+                smol::unblock(|| {
+                    run_query_on(FakeDevice {
+                        stall_writes: true,
+                        ..FakeDevice::default()
+                    })
+                }),
+                async {
+                    Timer::after(REPLY_TIMEOUT * 3).await;
+                    panic!("a stalled write blocked the query")
+                },
+            ));
+            assert!(result.is_err());
+            assert_eq!(written.len(), 1);
         }
     }
 }
