@@ -134,9 +134,13 @@ mod windows {
             parameters: [u8; 3],
         ) -> anyhow::Result<HidppReply> {
             let request = make_hidpp_request(feature_index, parameters);
-            self.device.write_output_report(&request).await?;
+            // The write is timed too: a stalled one would block the query forever.
             // A read abandoned here is picked up by the next one, so no report is lost.
-            future::or(self.read_reply(feature_index), async {
+            let reply = async {
+                self.device.write_output_report(&request).await?;
+                self.read_reply(feature_index).await
+            };
+            future::or(reply, async {
                 Timer::after(REPLY_TIMEOUT).await;
                 anyhow::bail!("No HID++ reply to feature {feature_index:#04x}")
             })
@@ -432,13 +436,14 @@ mod windows {
         struct FakeDevice {
             reads: VecDeque<HidResult<Vec<u8>>>,
             written: Vec<Vec<u8>>,
+            stall_writes: bool,
         }
 
         impl FakeDevice {
             fn replying(reads: impl IntoIterator<Item = HidResult<Vec<u8>>>) -> Self {
                 Self {
                     reads: reads.into_iter().collect(),
-                    written: Vec::new(),
+                    ..Self::default()
                 }
             }
         }
@@ -459,6 +464,9 @@ mod windows {
         impl AsyncHidWrite for FakeDevice {
             async fn write_output_report<'a>(&'a mut self, buf: &'a [u8]) -> HidResult<()> {
                 self.written.push(buf.to_vec());
+                if self.stall_writes {
+                    future::pending::<()>().await;
+                }
                 Ok(())
             }
         }
@@ -730,7 +738,12 @@ mod windows {
         fn run_query(
             replies: Vec<HidResult<Vec<u8>>>,
         ) -> (anyhow::Result<HeadsetPresence>, Vec<Vec<u8>>, Option<u8>) {
-            let mut device = FakeDevice::replying(replies);
+            run_query_on(FakeDevice::replying(replies))
+        }
+
+        fn run_query_on(
+            mut device: FakeDevice,
+        ) -> (anyhow::Result<HeadsetPresence>, Vec<Vec<u8>>, Option<u8>) {
             let state = AtomicU8::new(HeadsetPresence::Unknown as u8);
             let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
             let mut reader = HidppReader {
@@ -781,6 +794,16 @@ mod windows {
             assert!(waiting.elapsed() >= REPLY_TIMEOUT);
             assert_eq!(written.len(), 1);
             assert_eq!(discovered, None);
+        }
+
+        #[test]
+        fn query_gives_up_when_the_request_write_stalls() {
+            let (result, written, _) = run_query_on(FakeDevice {
+                stall_writes: true,
+                ..FakeDevice::default()
+            });
+            assert!(result.is_err());
+            assert_eq!(written.len(), 1);
         }
     }
 }
