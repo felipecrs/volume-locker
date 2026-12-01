@@ -66,15 +66,10 @@ pub enum MenuAction {
 }
 
 pub fn dismiss_tray_menu(hwnd: isize) {
-    use crate::bindings::{HWND, LPARAM, PostMessageW, WM_CANCELMODE, WPARAM};
+    use crate::bindings::{PostMessageW, WM_CANCELMODE};
     // SAFETY: PostMessageW takes the handle by value and reports an invalid one as an error.
     unsafe {
-        let _ = PostMessageW(
-            Some(HWND(hwnd as *mut std::ffi::c_void)),
-            WM_CANCELMODE as u32,
-            WPARAM(0),
-            LPARAM(0),
-        );
+        let _ = PostMessageW(Some(hwnd as _), WM_CANCELMODE as u32, 0, 0);
     }
 }
 

@@ -3,16 +3,16 @@ use super::seen_as_new::{build_fingerprint, compose_device_name};
 use super::{AudioBackend, AudioDevice, windows_com_policy_config};
 use crate::bindings::{
     AUDIO_VOLUME_NOTIFICATION_DATA, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree,
-    DEVICE_NOTIFY_CALLBACK, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, DEVICE_STATE_ACTIVE, EDataFlow,
-    ERole, HANDLE, HPOWERNOTIFY, IAudioEndpointVolume, IAudioEndpointVolumeCallback,
+    DEVICE_NOTIFY_CALLBACK, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, DEVICE_STATE_ACTIVE, E_POINTER,
+    EDataFlow, ERole, HPOWERNOTIFY, IAudioEndpointVolume, IAudioEndpointVolumeCallback,
     IAudioEndpointVolumeCallback_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PKEY_AudioEndpoint_FormFactor, PKEY_Device_ContainerId, PKEY_Device_DeviceDesc,
-    PKEY_Device_EnumeratorName, PKEY_DeviceInterface_FriendlyName, PROPERTYKEY, PROPVAR_PAD1,
-    PROPVAR_PAD2, PROPVAR_PAD3, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    PKEY_Device_EnumeratorName, PKEY_DeviceInterface_FriendlyName, PROPERTYKEY, PROPVARIANT,
     PropVariantClear, PropVariantToStringAlloc, PropVariantToUInt32,
-    RegisterSuspendResumeNotification, STGM_READ, UnregisterSuspendResumeNotification, VARTYPE,
-    VT_LPWSTR, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    RegisterSuspendResumeNotification, S_OK, STGM_READ, UnregisterSuspendResumeNotification,
+    VARTYPE, VT_LPWSTR, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    tagPROPVARIANT_0, tagPROPVARIANT_0_0, tagPROPVARIANT_0_0_0,
 };
 use crate::types::{
     DeviceChangeSource, DeviceFingerprint, DeviceId, DeviceRole, DeviceType, VolumeScalar,
@@ -20,7 +20,21 @@ use crate::types::{
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
-use windows_core::{HSTRING, PCWSTR, implement};
+use windows_core::{HRESULT, HSTRING, Interface, PCWSTR, implement};
+
+/// Runs a COM call that returns its value through a trailing out-parameter.
+pub(super) fn out<T: Default>(call: impl FnOnce(*mut T) -> HRESULT) -> windows_core::Result<T> {
+    let mut value = T::default();
+    call(&mut value).ok()?;
+    Ok(value)
+}
+
+/// Like [`out`] for an interface out-parameter, treating a null interface as an error.
+pub(super) fn out_interface<T: Interface>(
+    call: impl FnOnce(*mut Option<T>) -> HRESULT,
+) -> windows_core::Result<T> {
+    out(call)?.ok_or_else(|| windows_core::Error::from_hresult(E_POINTER))
+}
 
 const PKEY_DEVICE_INTERFACE_PATH: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows_core::GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
@@ -45,9 +59,9 @@ fn to_erole(role: DeviceRole) -> ERole {
 type DeviceChangeCallback = Arc<dyn Fn(DeviceChangeSource) + Send + Sync>;
 
 unsafe extern "system" fn power_suspend_resume_callback(
-    context: *const std::ffi::c_void,
+    context: *mut std::ffi::c_void,
     event_type: u32,
-    _setting: *const std::ffi::c_void,
+    _setting: *mut std::ffi::c_void,
 ) -> u32 {
     // Only react on resume from sleep, never on suspend
     if event_type == PBT_APMRESUMEAUTOMATIC as u32 || event_type == PBT_APMRESUMESUSPEND as u32 {
@@ -87,11 +101,11 @@ fn register_power_notification(callback: DeviceChangeCallback) -> Option<PowerNo
     // SAFETY: params is heap-allocated and kept alive in PowerNotifyGuard until UnregisterSuspendResumeNotification.
     let handle = unsafe {
         RegisterSuspendResumeNotification(
-            HANDLE((&raw const *params).cast_mut().cast()),
+            (&raw const *params).cast_mut().cast(),
             DEVICE_NOTIFY_CALLBACK as u32,
         )
     };
-    if handle.0.is_null() {
+    if handle.is_null() {
         log::warn!("Failed to register suspend/resume notification");
         return None;
     }
@@ -117,7 +131,7 @@ impl WindowsAudioBackend {
         let enumerator: IMMDeviceEnumerator =
             // SAFETY: COM is initialized via CoInitializeEx/init_mta (enforced by ComToken at construction);
             // MMDeviceEnumerator is a well-known COM CLSID that returns a valid interface pointer.
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)? };
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER as u32)? };
         Ok(Self {
             enumerator,
             device_change_callback: Mutex::new(None),
@@ -162,9 +176,9 @@ impl WindowsAudioDevice {
         let endpoint: IAudioEndpointVolume =
             // SAFETY: device from IMMDeviceEnumerator methods; Activate returns a COM interface pointer
             // that is ref-counted and valid for the lifetime of the returned wrapper.
-            unsafe { device.Activate(CLSCTX_INPROC_SERVER, None)? };
+            unsafe { device.Activate(CLSCTX_INPROC_SERVER as u32, None)? };
         // SAFETY: device from IMMDeviceEnumerator; GetId returns an allocated PWSTR freed via CoTaskMemFree.
-        let raw_id = unsafe { device.GetId()? };
+        let raw_id = out(|p| unsafe { device.GetId(p) })?;
         let id_result = unsafe { raw_id.to_string() }
             .map_err(|e| anyhow::anyhow!("Invalid UTF-16 in device ID: {e}"));
         unsafe { CoTaskMemFree(raw_id.0 as _) };
@@ -213,16 +227,16 @@ impl AudioBackend for WindowsAudioBackend {
             DeviceType::Input => eCapture,
         };
         // SAFETY: enumerator obtained from CoCreateInstance; COM manages the returned collection.
-        let collection = unsafe {
+        let collection = out_interface(|p| unsafe {
             self.enumerator
-                .EnumAudioEndpoints(endpoint_type, DEVICE_STATE_ACTIVE as u32)?
-        };
+                .EnumAudioEndpoints(endpoint_type, DEVICE_STATE_ACTIVE as u32, p)
+        })?;
         // SAFETY: collection is a valid COM pointer from EnumAudioEndpoints above.
-        let count = unsafe { collection.GetCount()? };
+        let count = out(|p| unsafe { collection.GetCount(p) })?;
         let mut devices = Vec::new();
         for i in 0..count {
             // SAFETY: index is within [0, GetCount()); COM manages the returned device.
-            let device = unsafe { collection.Item(i)? };
+            let device = out_interface(|p| unsafe { collection.Item(i, p) })?;
             devices.push(Box::new(WindowsAudioDevice::new(device)?) as Box<dyn AudioDevice>);
         }
         Ok(devices)
@@ -230,7 +244,8 @@ impl AudioBackend for WindowsAudioBackend {
 
     fn device_by_id(&self, id: &DeviceId) -> anyhow::Result<Box<dyn AudioDevice>> {
         // SAFETY: the temporary HSTRING is null-terminated and outlives this call.
-        let device = unsafe { self.enumerator.GetDevice(&HSTRING::from(&**id))? };
+        let device =
+            out_interface(|p| unsafe { self.enumerator.GetDevice(&HSTRING::from(&**id), p) })?;
         Ok(Box::new(WindowsAudioDevice::new(device)?))
     }
 
@@ -246,7 +261,8 @@ impl AudioBackend for WindowsAudioBackend {
         let role = to_erole(role);
         // SAFETY: COM was initialized via CoInitializeEx (guaranteed by ComToken);
         // enumerator is a valid COM pointer obtained from CoCreateInstance in new().
-        let device = unsafe { self.enumerator.GetDefaultAudioEndpoint(flow, role)? };
+        let device =
+            out_interface(|p| unsafe { self.enumerator.GetDefaultAudioEndpoint(flow, role, p) })?;
         Ok(Box::new(WindowsAudioDevice::new(device)?))
     }
 
@@ -258,7 +274,7 @@ impl AudioBackend for WindowsAudioBackend {
             CoCreateInstance(
                 &windows_com_policy_config::POLICY_CONFIG_CLIENT,
                 None,
-                CLSCTX_INPROC_SERVER,
+                CLSCTX_INPROC_SERVER as u32,
             )?
         };
         let wide = HSTRING::from(&**device_id);
@@ -314,7 +330,9 @@ impl AudioBackend for WindowsAudioBackend {
 
     fn device_fingerprint(&self, id: &DeviceId) -> Option<DeviceFingerprint> {
         // SAFETY: the temporary HSTRING is null-terminated and outlives this call.
-        let device = unsafe { self.enumerator.GetDevice(&HSTRING::from(&**id)).ok()? };
+        let device =
+            out_interface(|p| unsafe { self.enumerator.GetDevice(&HSTRING::from(&**id), p) })
+                .ok()?;
         get_device_fingerprint(&device)
     }
 
@@ -333,7 +351,7 @@ impl AudioBackend for WindowsAudioBackend {
             CoCreateInstance(
                 &windows_com_policy_config::POLICY_CONFIG_CLIENT,
                 None,
-                CLSCTX_INPROC_SERVER,
+                CLSCTX_INPROC_SERVER as u32,
             )?
         };
         let wide_id = HSTRING::from(&**id);
@@ -374,9 +392,9 @@ impl AudioDevice for WindowsAudioDevice {
 
     fn volume(&self) -> anyhow::Result<VolumeScalar> {
         // SAFETY: endpoint obtained from IMMDevice::Activate; COM manages its lifetime.
-        Ok(VolumeScalar::from(unsafe {
-            self.endpoint.GetMasterVolumeLevelScalar()?
-        }))
+        Ok(VolumeScalar::from(out(|p| unsafe {
+            self.endpoint.GetMasterVolumeLevelScalar(p)
+        })?))
     }
 
     fn set_volume(&self, volume: VolumeScalar) -> anyhow::Result<()> {
@@ -391,7 +409,7 @@ impl AudioDevice for WindowsAudioDevice {
 
     fn is_muted(&self) -> anyhow::Result<bool> {
         // SAFETY: endpoint obtained from IMMDevice::Activate; COM manages its lifetime.
-        Ok(unsafe { self.endpoint.GetMute()?.as_bool() })
+        Ok(out(|p| unsafe { self.endpoint.GetMute(p) })?.as_bool())
     }
 
     fn set_mute(&self, muted: bool) -> anyhow::Result<()> {
@@ -402,7 +420,7 @@ impl AudioDevice for WindowsAudioDevice {
 
     fn is_active(&self) -> anyhow::Result<bool> {
         // SAFETY: device obtained from IMMDeviceEnumerator methods which return valid COM pointers.
-        let state = unsafe { self.device.GetState()? };
+        let state = out(|p| unsafe { self.device.GetState(p) })?;
         Ok(state == DEVICE_STATE_ACTIVE as u32)
     }
 
@@ -436,30 +454,25 @@ pub struct AudioDevicesChangedCallback {
 }
 
 impl IMMNotificationClient_Impl for AudioDevicesChangedCallback_Impl {
-    fn OnDeviceStateChanged(&self, dev_id: &PCWSTR, state: u32) -> windows_core::Result<()> {
+    fn OnDeviceStateChanged(&self, dev_id: &PCWSTR, state: u32) -> HRESULT {
         let id = pcwstr_to_device_id(dev_id);
         (self.callback)(DeviceChangeSource::DeviceStateChanged(id, state));
-        Ok(())
+        S_OK
     }
 
-    fn OnDeviceAdded(&self, dev_id: &PCWSTR) -> windows_core::Result<()> {
+    fn OnDeviceAdded(&self, dev_id: &PCWSTR) -> HRESULT {
         let id = pcwstr_to_device_id(dev_id);
         (self.callback)(DeviceChangeSource::DeviceAdded(id));
-        Ok(())
+        S_OK
     }
 
-    fn OnDeviceRemoved(&self, dev_id: &PCWSTR) -> windows_core::Result<()> {
+    fn OnDeviceRemoved(&self, dev_id: &PCWSTR) -> HRESULT {
         let id = pcwstr_to_device_id(dev_id);
         (self.callback)(DeviceChangeSource::DeviceRemoved(id));
-        Ok(())
+        S_OK
     }
 
-    fn OnDefaultDeviceChanged(
-        &self,
-        flow: EDataFlow,
-        role: ERole,
-        dev_id: &PCWSTR,
-    ) -> windows_core::Result<()> {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, dev_id: &PCWSTR) -> HRESULT {
         let id = pcwstr_to_device_id(dev_id);
         let flow_str = match flow {
             f if f == eRender => "Output",
@@ -477,14 +490,10 @@ impl IMMNotificationClient_Impl for AudioDevicesChangedCallback_Impl {
             flow_str.to_string(),
             role_str.to_string(),
         ));
-        Ok(())
+        S_OK
     }
 
-    fn OnPropertyValueChanged(
-        &self,
-        dev_id: &PCWSTR,
-        key: &PROPERTYKEY,
-    ) -> windows_core::Result<()> {
+    fn OnPropertyValueChanged(&self, dev_id: &PCWSTR, key: &PROPERTYKEY) -> HRESULT {
         // Only react when an endpoint's name or icon changes (e.g. user edited the device in
         // Windows Sound Settings; a rename edits PKEY_Device_DeviceDesc). Other property updates
         // (internal routing, formats, volume, Bluetooth battery/telemetry) fire continuously and
@@ -494,13 +503,13 @@ impl IMMNotificationClient_Impl for AudioDevicesChangedCallback_Impl {
         } else if *key == PKEY_ENDPOINT_ICON_PATH {
             DeviceChangeSource::DeviceIconChanged
         } else {
-            return Ok(());
+            return S_OK;
         };
         let id = pcwstr_to_device_id(dev_id);
         if !id.is_empty() {
             (self.callback)(source(id));
         }
-        Ok(())
+        S_OK
     }
 }
 
@@ -510,7 +519,7 @@ pub struct VolumeChangeCallback {
 }
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeChangeCallback_Impl {
-    fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows_core::Result<()> {
+    fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> HRESULT {
         // SAFETY: pnotify is provided by the COM runtime and points to a valid
         // AUDIO_VOLUME_NOTIFICATION_DATA for the duration of this callback invocation.
         let new_volume = unsafe {
@@ -519,7 +528,7 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeChangeCallback_Impl {
                 .map(|p| VolumeScalar::from(p.fMasterVolume))
         };
         (self.callback)(new_volume);
-        Ok(())
+        S_OK
     }
 }
 
@@ -528,20 +537,19 @@ pub(super) unsafe fn read_prop_string(
     key: &PROPERTYKEY,
 ) -> Option<String> {
     // SAFETY: prop_store is a valid COM interface pointer; key is a valid PROPERTYKEY.
-    let mut prop = unsafe { prop_store.GetValue(key).ok()? };
+    let mut prop = out(|p| unsafe { prop_store.GetValue(key, p) }).ok()?;
     unsafe { take_prop_string(&mut prop) }
 }
 
 /// Converts `prop` to a string and clears it.
 pub(super) unsafe fn take_prop_string(prop: &mut PROPVARIANT) -> Option<String> {
-    let str_result = match unsafe { PropVariantToStringAlloc(&raw const *prop) } {
-        Ok(pwstr) => {
+    let str_result = out(|p| unsafe { PropVariantToStringAlloc(&raw const *prop, p) })
+        .ok()
+        .and_then(|pwstr| {
             let s = unsafe { pwstr.to_string().ok() };
-            unsafe { CoTaskMemFree(pwstr.0 as _) };
+            unsafe { CoTaskMemFree(pwstr.0.cast()) };
             s
-        }
-        Err(_) => None,
-    };
+        });
     let _ = unsafe { PropVariantClear(prop) };
     str_result
 }
@@ -551,8 +559,8 @@ unsafe fn read_prop_u32(
     key: &PROPERTYKEY,
 ) -> Option<u32> {
     // SAFETY: prop_store is a valid COM interface pointer; key is a valid PROPERTYKEY.
-    let mut prop = unsafe { prop_store.GetValue(key).ok()? };
-    let val = unsafe { PropVariantToUInt32(&raw const prop) }.ok();
+    let mut prop = out(|p| unsafe { prop_store.GetValue(key, p) }).ok()?;
+    let val = out(|p| unsafe { PropVariantToUInt32(&raw const prop, p) }).ok();
     let _ = unsafe { PropVariantClear(&mut prop) };
     val
 }
@@ -560,7 +568,7 @@ unsafe fn read_prop_u32(
 fn get_device_name(device: &IMMDevice) -> windows_core::Result<String> {
     // SAFETY: device from IMMDeviceEnumerator; property store operations are standard COM calls.
     let (desc, interface) = unsafe {
-        let prop_store = device.OpenPropertyStore(STGM_READ as u32)?;
+        let prop_store = out_interface(|p| device.OpenPropertyStore(STGM_READ as u32, p))?;
         (
             read_prop_string(&prop_store, &PKEY_Device_DeviceDesc),
             read_prop_string(&prop_store, &PKEY_DeviceInterface_FriendlyName),
@@ -572,7 +580,7 @@ fn get_device_name(device: &IMMDevice) -> windows_core::Result<String> {
 
 fn get_device_fingerprint(device: &IMMDevice) -> Option<DeviceFingerprint> {
     unsafe {
-        let prop_store = device.OpenPropertyStore(STGM_READ as u32).ok()?;
+        let prop_store = out_interface(|p| device.OpenPropertyStore(STGM_READ as u32, p)).ok()?;
         let device_desc = read_prop_string(&prop_store, &PKEY_Device_DeviceDesc);
         let interface_name = read_prop_string(&prop_store, &PKEY_DeviceInterface_FriendlyName);
         let enumerator_name = read_prop_string(&prop_store, &PKEY_Device_EnumeratorName);
@@ -602,13 +610,13 @@ fn set_policy_config_string(
 ) -> anyhow::Result<()> {
     let wide_value = HSTRING::from(value);
     let mut prop = PROPVARIANT {
-        Anonymous: PROPVARIANT_0 {
-            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
-                vt: VARTYPE(VT_LPWSTR as u16),
-                wReserved1: PROPVAR_PAD1(0),
-                wReserved2: PROPVAR_PAD2(0),
-                wReserved3: PROPVAR_PAD3(0),
-                Anonymous: PROPVARIANT_0_0_0 {
+        Anonymous: tagPROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(tagPROPVARIANT_0_0 {
+                vt: VT_LPWSTR as VARTYPE,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: tagPROPVARIANT_0_0_0 {
                     pwszVal: windows_core::PWSTR(wide_value.as_ptr().cast_mut()),
                 },
             }),
@@ -645,10 +653,18 @@ mod tests {
     }
 
     #[test]
+    fn out_interface_rejects_failure_and_null() {
+        let failed = out_interface::<IMMDevice>(|_| E_POINTER);
+        assert_eq!(failed.unwrap_err().code(), E_POINTER);
+        let null = out_interface::<IMMDevice>(|_| S_OK);
+        assert_eq!(null.unwrap_err().code(), E_POINTER);
+    }
+
+    #[test]
     fn power_callback_fires_only_on_resume() {
         const PBT_APMSUSPEND: u32 = 0x0004;
         let (count, callback) = counting_callback();
-        let context = (&raw const callback).cast();
+        let context = (&raw const callback).cast_mut().cast();
 
         for (event, expected) in [
             (PBT_APMSUSPEND, 0),
@@ -656,7 +672,7 @@ mod tests {
             (PBT_APMRESUMESUSPEND as u32, 2),
         ] {
             // SAFETY: context points to `callback`, which outlives this call.
-            unsafe { power_suspend_resume_callback(context, event, std::ptr::null()) };
+            unsafe { power_suspend_resume_callback(context, event, std::ptr::null_mut()) };
             assert_eq!(count.load(Ordering::SeqCst), expected);
         }
     }
