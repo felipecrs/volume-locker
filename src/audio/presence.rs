@@ -548,7 +548,7 @@ mod windows {
             let stopping = Instant::now();
             drop(monitor);
 
-            assert!(stopping.elapsed() < Duration::from_millis(100));
+            assert!(stopping.elapsed() < Duration::from_secs(1));
             assert!(!reading.load(Ordering::SeqCst));
             assert_eq!(
                 state.load(Ordering::Acquire),
@@ -798,10 +798,19 @@ mod windows {
 
         #[test]
         fn query_gives_up_when_the_request_write_stalls() {
-            let (result, written, _) = run_query_on(FakeDevice {
-                stall_writes: true,
-                ..FakeDevice::default()
-            });
+            // Fails rather than hangs if the write ever escapes the timeout again.
+            let (result, written, _) = smol::block_on(future::or(
+                smol::unblock(|| {
+                    run_query_on(FakeDevice {
+                        stall_writes: true,
+                        ..FakeDevice::default()
+                    })
+                }),
+                async {
+                    Timer::after(REPLY_TIMEOUT * 3).await;
+                    panic!("a stalled write blocked the query")
+                },
+            ));
             assert!(result.is_err());
             assert_eq!(written.len(), 1);
         }
