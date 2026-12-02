@@ -465,18 +465,31 @@ mod windows {
     ) -> anyhow::Result<()> {
         // The Win32 backend enumerates and opens synchronously.
         let mut device = smol::unblock(move || smol::block_on(open(profile))).await?;
+        listen_on(profile, &mut device, &state, &on_change, &query_done).await
+    }
+
+    async fn listen_on(
+        profile: HidPresenceProfile,
+        device: &mut (impl AsyncHidRead + AsyncHidWrite),
+        state: &AtomicU8,
+        on_change: &Arc<dyn Fn() + Send + Sync>,
+        query_done: &Sender<()>,
+    ) -> anyhow::Result<()> {
         let mut feature_index = None;
         if let Some(query) = profile.initial_query {
             let mut reader = HidppReader {
-                device: &mut device,
+                device: &mut *device,
                 profile,
                 framing: Framing::of(query),
-                state: &state,
-                on_change: &on_change,
+                state,
+                on_change,
                 discovered_index: None,
             };
             match query_initial_state(query, &mut reader).await {
-                Ok(initial_state) => publish(profile.model, &state, initial_state, &on_change),
+                Ok(initial_state) => publish(profile.model, state, initial_state, on_change),
+                // Status events can't be read without the index, so reconnect and look it up
+                // again; Solaar notes that some receivers stay silent until the headset is on.
+                Err(error) if reader.discovered_index.is_none() => return Err(error),
                 Err(error) => {
                     log::warn!("Cannot query initial {} state: {error:#}", profile.model);
                 }
@@ -486,7 +499,7 @@ mod windows {
         }
         log::info!("Listening for {} status events", profile.model);
         // After the status query on connect, monitoring only reads input reports.
-        observe_reports(profile, &mut device, &state, &on_change, feature_index).await
+        observe_reports(profile, device, state, on_change, feature_index).await
     }
 
     // Shared by every protocol adapter and exercised with synthetic reports and
@@ -948,6 +961,51 @@ mod windows {
                 );
                 assert_eq!(written[1][..6], [0x50, 0x23, 0x03, 0x00, 3, 0x0b]);
             }
+        }
+
+        /// Runs `listen_on` until it returns, or for a while past the reply timeout; returns
+        /// its result (None while still listening) and the last published state.
+        fn run_listen_on(
+            profile: HidPresenceProfile,
+            mut device: FakeDevice,
+        ) -> (Option<anyhow::Result<()>>, u8) {
+            let state = AtomicU8::new(HeadsetPresence::Unknown as u8);
+            let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let (query_done, _query_finished) = channel::bounded(1);
+            let result = smol::block_on(future::or(
+                async {
+                    Some(listen_on(profile, &mut device, &state, &callback, &query_done).await)
+                },
+                async {
+                    Timer::after(REPLY_TIMEOUT + Duration::from_millis(500)).await;
+                    None
+                },
+            ));
+            (result, state.into_inner())
+        }
+
+        #[test]
+        fn a_silent_receiver_ends_listening_so_the_lookup_is_retried() {
+            let (result, _) = run_listen_on(PRO_X3_PROFILE, FakeDevice::default());
+            assert!(result.unwrap().is_err());
+        }
+
+        #[test]
+        fn a_failed_status_read_after_the_lookup_keeps_listening_for_events() {
+            let (result, state) = run_listen_on(
+                PRO_X3_PROFILE,
+                FakeDevice::replying([
+                    Ok(centurion_frame(&[0x50, 0x23, 0x06, 0x00, 0, 0x0b, 3, 0, 1])),
+                    Ok(centurion_frame(&[
+                        0x50, 0x23, 0x05, 0x00, 0xff, 3, 0x0b, 0x04,
+                    ])),
+                    Ok(centurion_frame(&[
+                        0x50, 0x23, 0x05, 0x00, 3, 0x00, 0x00, 0x01,
+                    ])),
+                ]),
+            );
+            assert!(result.is_none());
+            assert_eq!(state, HeadsetPresence::Available as u8);
         }
 
         #[test]

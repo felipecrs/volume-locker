@@ -25,7 +25,7 @@ The state starts as Unknown. It changes when a status query succeeds or a valid 
 
 - **Status query:** read-only, and runs each time the monitor connects to the device. A failed query does not mean Unavailable, unless it returns the error a profile maps to Unavailable.
 - **Monitor failure:** resets the state to Unknown.
-- **Feature index:** some devices assign status events a feature index that only the startup query can discover. If that lookup fails, their status events are ignored and the state stays Unknown until the monitor reconnects.
+- **Feature index:** some devices assign status events a feature index that only the startup query can discover. If that lookup fails, the state stays Unknown and the monitor reconnects to look it up again.
 - **Limits:** a link-loss report may not distinguish power-off from out-of-range or interference, and detection may vary by firmware.
 
 ## Adding a headset
