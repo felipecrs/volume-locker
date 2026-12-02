@@ -6,11 +6,12 @@ Some wireless receivers keep their Windows audio endpoint active while the heads
 
 ## Supported headsets
 
-| Device        | USB VID:PID | Observed signal                    | Startup status query                |
-| ------------- | ----------- | ---------------------------------- | ----------------------------------- |
-| Astro A50 X   | `046d:0b0b` | Power-state HID reports            | None                                |
-| Logitech G533 | `046d:0a66` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
-| Logitech G733 | `046d:0ab5` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
+| Device                     | USB VID:PID | Observed signal                    | Startup status query                |
+| -------------------------- | ----------- | ---------------------------------- | ----------------------------------- |
+| Astro A50 X                | `046d:0b0b` | Power-state HID reports            | None                                |
+| Logitech G533              | `046d:0a66` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
+| Logitech G733              | `046d:0ab5` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
+| Logitech PRO X3 LIGHTSPEED | `046d:0b45` | Receiver bridge connection events  | Receiver bridge connection state    |
 
 ## How the state changes
 

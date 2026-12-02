@@ -1,6 +1,7 @@
 use super::{
-    HIDPP_DIRECT_DEVICE_INDEX, HIDPP_LONG_REPORT_ID, HIDPP_LONG_REPORT_LENGTH, HeadsetPresence,
-    HidPresenceProfile, InitialQuery, decode_adc_flags,
+    CENTURION_REPORT_ID, CENTURION_REPORT_LENGTH, HIDPP_DIRECT_DEVICE_INDEX, HIDPP_LONG_REPORT_ID,
+    HIDPP_LONG_REPORT_LENGTH, HeadsetPresence, HidPresenceProfile, InitialQuery, decode_adc_flags,
+    decode_bridge_connection,
 };
 
 pub const A50X_PROFILE: HidPresenceProfile = HidPresenceProfile {
@@ -42,7 +43,21 @@ pub const G733_PROFILE: HidPresenceProfile = HidPresenceProfile {
     }),
 };
 
-pub const PROFILES: &[HidPresenceProfile] = &[A50X_PROFILE, G533_PROFILE, G733_PROFILE];
+pub const PRO_X3_PROFILE: HidPresenceProfile = HidPresenceProfile {
+    model: "prox3",
+    vendor_id: 0x046d,
+    product_id: 0x0b45,
+    usage_page: 0xffa0,
+    usage: 0x0001,
+    report_length: CENTURION_REPORT_LENGTH,
+    decode: decode_bridge_connection_event,
+    initial_query: Some(InitialQuery::CenturionBridgeConnection {
+        device_address: 0x23,
+    }),
+};
+
+pub const PROFILES: &[HidPresenceProfile] =
+    &[A50X_PROFILE, G533_PROFILE, G733_PROFILE, PRO_X3_PROFILE];
 
 /// Observed on A50 X 046d:0b0b, firmware 1.3.21, during a real on/off cycle.
 /// Ignore chatmix (command 0x0a): its center value also appears during power-off.
@@ -73,6 +88,33 @@ fn decode_adc_measurement_report(
                 0x00,
             ])
     .then(|| decode_adc_flags(report[6]))
+}
+
+/// Observed on PRO X3 LIGHTSPEED 046d:0b45 during real on/off cycles. The receiver's bridge
+/// sends event 0 (software ID 0) when the headset links or drops; firmware assigns its index.
+fn decode_bridge_connection_event(
+    report: &[u8],
+    bridge_index: Option<u8>,
+) -> Option<HeadsetPresence> {
+    let bridge_index = bridge_index?;
+    if report.len() != CENTURION_REPORT_LENGTH {
+        return None;
+    }
+    // Length 5 counts the flags byte, bridge index, event and the two state bytes.
+    match report {
+        [
+            CENTURION_REPORT_ID,
+            _,
+            0x05,
+            0x00,
+            index,
+            0x00,
+            high,
+            low,
+            ..,
+        ] if *index == bridge_index => Some(decode_bridge_connection([*high, *low])),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +235,58 @@ mod tests {
             (G733_PROFILE.decode)(&[0x11, 0xff, 0x07, 0x00, 0x0f, 0x41, 0x00], Some(8)),
             None
         );
+    }
+
+    fn centurion_frame(bytes: &[u8]) -> [u8; 64] {
+        let mut frame = [0; 64];
+        frame[..bytes.len()].copy_from_slice(bytes);
+        frame
+    }
+
+    #[test]
+    fn pro_x3_profile_matches_its_receiver_vendor_collection() {
+        assert!(PRO_X3_PROFILE.matches(0x046d, 0x0b45, 0xffa0, 0x0001));
+        assert!(!PRO_X3_PROFILE.matches(0x046d, 0x0b45, 0xff13, 0x0001));
+        assert!(!PRO_X3_PROFILE.matches(0x046d, 0x0b45, 0x000c, 0x0001));
+    }
+
+    #[test]
+    fn captured_pro_x3_bridge_events_decode_power_transitions() {
+        let decode = PRO_X3_PROFILE.decode;
+        let on = centurion_frame(&[0x50, 0x23, 0x05, 0x00, 0x03, 0x00, 0x00, 0x01]);
+        let off = centurion_frame(&[0x50, 0x23, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00]);
+        assert_eq!(decode(&on, Some(3)), Some(HeadsetPresence::Available));
+        assert_eq!(decode(&off, Some(3)), Some(HeadsetPresence::Unavailable));
+        assert_eq!(
+            decode(
+                &centurion_frame(&[0x50, 0x23, 0x05, 0x00, 0x03, 0x00, 0x00, 0x02]),
+                Some(3)
+            ),
+            Some(HeadsetPresence::Unknown)
+        );
+        // Firmware assigns the bridge index, so it must come from the startup query.
+        assert_eq!(decode(&on, None), None);
+        assert_eq!(decode(&on, Some(4)), None);
+        for length in 0..64 {
+            assert_eq!(decode(&on[..length], Some(3)), None);
+        }
+    }
+
+    #[test]
+    fn other_pro_x3_traffic_is_not_a_connection_event() {
+        for report in [
+            // Feature 0x0309 event seen next to each transition; its meaning is unverified.
+            centurion_frame(&[0x50, 0x23, 0x04, 0x00, 0x05, 0x10, 0x01]),
+            // A bridge acknowledgement and a headset message relayed by the bridge.
+            centurion_frame(&[0x50, 0x23, 0x03, 0x00, 0x03, 0x17]),
+            centurion_frame(&[0x50, 0x23, 0x0b, 0x00, 0x03, 0x10, 0x00, 0x06, 0x00, 0x00]),
+            // Bridge function 0 reply to another client that used software ID 0.
+            centurion_frame(&[0x50, 0x23, 0x08, 0x00, 0x03, 0x00, 0x03, 0xe8, 0x00, 0x01]),
+            // The second fragment of a split message.
+            centurion_frame(&[0x50, 0x23, 0x05, 0x02, 0x03, 0x00, 0x00, 0x00]),
+        ] {
+            assert_eq!((PRO_X3_PROFILE.decode)(&report, Some(3)), None);
+        }
     }
 
     #[test]
