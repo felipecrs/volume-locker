@@ -60,7 +60,8 @@ fn decode_adc_flags(flags: u8) -> HeadsetPresence {
     }
 }
 
-/// Solaar reads these bytes as a connection type nibble and a 12-bit count of linked devices.
+/// Solaar reads these bytes as a connection type nibble and the 12-bit length of a linked-device
+/// list, which is empty when the headset is disconnected.
 /// This receiver sends `00 00` with the headset off and `00 01` with it on; other values are
 /// unseen, so they stay Unknown.
 fn decode_bridge_connection(state: [u8; 2]) -> HeadsetPresence {
