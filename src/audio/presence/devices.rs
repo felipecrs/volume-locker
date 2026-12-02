@@ -1,7 +1,7 @@
 use super::{
-    CENTURION_REPORT_ID, CENTURION_REPORT_LENGTH, HIDPP_DIRECT_DEVICE_INDEX, HIDPP_LONG_REPORT_ID,
-    HIDPP_LONG_REPORT_LENGTH, HeadsetPresence, HidPresenceProfile, InitialQuery, decode_adc_flags,
-    decode_bridge_connection,
+    CENTURION_REPORT_LENGTH, HIDPP_DIRECT_DEVICE_INDEX, HIDPP_LONG_REPORT_ID,
+    HIDPP_LONG_REPORT_LENGTH, HeadsetPresence, HidPresenceProfile, InitialQuery, centurion_message,
+    decode_adc_flags, decode_bridge_connection,
 };
 
 pub const A50X_PROFILE: HidPresenceProfile = HidPresenceProfile {
@@ -97,22 +97,11 @@ fn decode_bridge_connection_event(
     bridge_index: Option<u8>,
 ) -> Option<HeadsetPresence> {
     let bridge_index = bridge_index?;
-    if report.len() != CENTURION_REPORT_LENGTH {
-        return None;
-    }
-    // Length 5 counts the flags byte, bridge index, event and the two state bytes.
-    match report {
-        [
-            CENTURION_REPORT_ID,
-            _,
-            0x05,
-            0x00,
-            index,
-            0x00,
-            high,
-            low,
-            ..,
-        ] if *index == bridge_index => Some(decode_bridge_connection([*high, *low])),
+    // Solaar documents that linked-device details may follow the two state bytes.
+    match centurion_message(report)? {
+        [index, 0x00, high, low, ..] if *index == bridge_index => {
+            Some(decode_bridge_connection([*high, *low]))
+        }
         _ => None,
     }
 }
@@ -264,6 +253,14 @@ mod tests {
             ),
             Some(HeadsetPresence::Unknown)
         );
+        // Linked-device details after the state bytes don't change the state.
+        assert_eq!(
+            decode(
+                &centurion_frame(&[0x50, 0x23, 0x07, 0x00, 0x03, 0x00, 0x00, 0x01, 0xaa, 0xbb]),
+                Some(3)
+            ),
+            Some(HeadsetPresence::Available)
+        );
         // Firmware assigns the bridge index, so it must come from the startup query.
         assert_eq!(decode(&on, None), None);
         assert_eq!(decode(&on, Some(4)), None);
@@ -280,13 +277,22 @@ mod tests {
             // A bridge acknowledgement and a headset message relayed by the bridge.
             centurion_frame(&[0x50, 0x23, 0x03, 0x00, 0x03, 0x17]),
             centurion_frame(&[0x50, 0x23, 0x0b, 0x00, 0x03, 0x10, 0x00, 0x06, 0x00, 0x00]),
-            // Bridge function 0 reply to another client that used software ID 0.
-            centurion_frame(&[0x50, 0x23, 0x08, 0x00, 0x03, 0x00, 0x03, 0xe8, 0x00, 0x01]),
+            // An event whose length byte leaves no room for the state bytes.
+            centurion_frame(&[0x50, 0x23, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00]),
             // The second fragment of a split message.
             centurion_frame(&[0x50, 0x23, 0x05, 0x02, 0x03, 0x00, 0x00, 0x00]),
         ] {
             assert_eq!((PRO_X3_PROFILE.decode)(&report, Some(3)), None);
         }
+        // A bridge function 0 reply to a client that broke convention with software ID 0
+        // looks like an event; its bytes are not a state, so it can only reset to Unknown.
+        assert_eq!(
+            (PRO_X3_PROFILE.decode)(
+                &centurion_frame(&[0x50, 0x23, 0x08, 0x00, 0x03, 0x00, 0x03, 0xe8, 0x00, 0x01]),
+                Some(3)
+            ),
+            Some(HeadsetPresence::Unknown)
+        );
     }
 
     #[test]

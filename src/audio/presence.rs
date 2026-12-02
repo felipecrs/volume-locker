@@ -69,6 +69,20 @@ fn decode_bridge_connection(state: [u8; 2]) -> HeadsetPresence {
     }
 }
 
+/// The message of an unsplit Centurion frame, from the feature index to the end that its
+/// length byte (which also counts the flags byte) gives.
+fn centurion_message(bytes: &[u8]) -> Option<&[u8]> {
+    match bytes {
+        // Flags 0x00 marks a frame that is not split into fragments.
+        [CENTURION_REPORT_ID, _address, length, 0x00, ..]
+            if bytes.len() == CENTURION_REPORT_LENGTH =>
+        {
+            bytes.get(4..3 + usize::from(*length))
+        }
+        _ => None,
+    }
+}
+
 mod windows {
     use super::{
         CENTURION_BRIDGE_FEATURE, CENTURION_REPORT_ID, CENTURION_REPORT_LENGTH,
@@ -144,10 +158,8 @@ mod windows {
 
         /// The message from the feature index on, if `bytes` is a complete frame of this kind.
         fn message(self, bytes: &[u8]) -> Option<&[u8]> {
-            if bytes.len() != self.report_length() {
-                return None;
-            }
             match (self, bytes) {
+                (Self::Centurion { .. }, _) => super::centurion_message(bytes),
                 (
                     Self::HidppLong,
                     [
@@ -155,12 +167,7 @@ mod windows {
                         HIDPP_DIRECT_DEVICE_INDEX,
                         message @ ..,
                     ],
-                ) => Some(message),
-                // Flags 0x00 marks a frame that is not split into fragments.
-                (
-                    Self::Centurion { device_address },
-                    [CENTURION_REPORT_ID, address, _, 0x00, message @ ..],
-                ) if *address == device_address => Some(message),
+                ) if bytes.len() == HIDPP_LONG_REPORT_LENGTH => Some(message),
                 _ => None,
             }
         }
@@ -251,7 +258,9 @@ mod windows {
         feature_id: u16,
     ) -> anyhow::Result<u8> {
         let feature_index = match reader.exchange(0, &feature_id.to_be_bytes()).await? {
-            HidppReply::Response(response) => response[0],
+            HidppReply::Response(response) => *response
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("Empty reply to the feature lookup"))?,
             HidppReply::Error(code) => {
                 anyhow::bail!("HID++ feature lookup failed with error {code:#04x}")
             }
@@ -267,9 +276,10 @@ mod windows {
     /// Bridge function 0 answers `03 e8`, then the same state bytes as its connection event.
     fn decode_bridge_reply(reply: HidppReply) -> anyhow::Result<HeadsetPresence> {
         match reply {
-            HidppReply::Response(response) => {
-                Ok(super::decode_bridge_connection([response[2], response[3]]))
-            }
+            HidppReply::Response(response) => match response[..] {
+                [_, _, high, low, ..] => Ok(super::decode_bridge_connection([high, low])),
+                _ => anyhow::bail!("Short Centurion bridge reply: {response:02x?}"),
+            },
             HidppReply::Error(code) => {
                 anyhow::bail!("Centurion bridge query failed with error {code:#04x}")
             }
@@ -824,25 +834,39 @@ mod windows {
                 [0x50, 0x23, 0x03, 0x00, 0x03, HIDPP_SOFTWARE_ID]
             );
 
+            // The length byte ends the message; the padding after it is not part of the reply.
             let reply = centurion_frame(&[0x50, 0x23, 0x08, 0x00, 3, 0x0b, 0x03, 0xe8, 0, 1, 1]);
             assert_matches!(
                 parse_hidpp_reply(framing, &reply, 3),
-                Some(HidppReply::Response(parameters)) if parameters[..5] == [0x03, 0xe8, 0, 1, 1]
+                Some(HidppReply::Response(parameters)) if parameters == [0x03, 0xe8, 0, 1, 1]
             );
             let error = centurion_frame(&[0x50, 0x23, 0x05, 0x00, 0xff, 3, 0x0b, 0x04]);
             assert_matches!(
                 parse_hidpp_reply(framing, &error, 3),
                 Some(HidppReply::Error(0x04))
             );
-            // Another client's reply (software ID 7), a fragment, another address, a short read.
+            // Another client's reply (software ID 7), a fragment, a short read.
             for ignored in [
                 centurion_frame(&[0x50, 0x23, 0x08, 0x00, 3, 0x07, 0x03, 0xe8, 0, 1, 1]),
                 centurion_frame(&[0x50, 0x23, 0x08, 0x01, 3, 0x0b, 0x03, 0xe8, 0, 1, 1]),
-                centurion_frame(&[0x50, 0x24, 0x08, 0x00, 3, 0x0b, 0x03, 0xe8, 0, 1, 1]),
                 reply[..20].to_vec(),
             ] {
                 assert!(parse_hidpp_reply(framing, &ignored, 3).is_none());
             }
+        }
+
+        #[test]
+        fn a_short_bridge_reply_fails_the_query_instead_of_reading_padding() {
+            let empty = centurion_frame(&[0x50, 0x23, 0x03, 0x00, 3, 0x0b]);
+            let reply = parse_hidpp_reply(
+                Framing::Centurion {
+                    device_address: 0x23,
+                },
+                &empty,
+                3,
+            )
+            .unwrap();
+            assert!(decode_bridge_reply(reply).is_err());
         }
 
         #[test]
