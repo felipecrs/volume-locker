@@ -15,6 +15,8 @@ pub enum InitialQuery {
         feature_id: u16,
         unavailable_error: u8,
     },
+    /// Reads the connection state of the receiver's Centurion bridge (feature 0x0003).
+    CenturionBridgeConnection { device_address: u8 },
 }
 
 /// One verified HID interface and its device-specific status interpretation.
@@ -43,6 +45,9 @@ impl HidPresenceProfile {
 const HIDPP_LONG_REPORT_ID: u8 = 0x11;
 const HIDPP_LONG_REPORT_LENGTH: usize = 20;
 const HIDPP_DIRECT_DEVICE_INDEX: u8 = 0xff;
+const CENTURION_REPORT_ID: u8 = 0x50;
+const CENTURION_REPORT_LENGTH: usize = 64;
+const CENTURION_BRIDGE_FEATURE: u16 = 0x0003;
 
 #[path = "presence/devices.rs"]
 pub mod devices;
@@ -55,8 +60,35 @@ fn decode_adc_flags(flags: u8) -> HeadsetPresence {
     }
 }
 
+/// Solaar reads these bytes as a connection type nibble and the 12-bit length of a linked-device
+/// list, which is empty when the headset is disconnected.
+/// This receiver sends `00 00` with the headset off and `00 01` with it on; other values are
+/// unseen, so they stay Unknown.
+fn decode_bridge_connection(state: [u8; 2]) -> HeadsetPresence {
+    match state {
+        [0x00, 0x00] => HeadsetPresence::Unavailable,
+        [0x00, 0x01] => HeadsetPresence::Available,
+        _ => HeadsetPresence::Unknown,
+    }
+}
+
+/// The message of an unsplit Centurion frame, from the feature index to the end that its
+/// length byte (which also counts the flags byte) gives.
+fn centurion_message(bytes: &[u8]) -> Option<&[u8]> {
+    match bytes {
+        // Flags 0x00 marks a frame that is not split into fragments.
+        [CENTURION_REPORT_ID, _address, length, 0x00, ..]
+            if bytes.len() == CENTURION_REPORT_LENGTH =>
+        {
+            bytes.get(4..3 + usize::from(*length))
+        }
+        _ => None,
+    }
+}
+
 mod windows {
     use super::{
+        CENTURION_BRIDGE_FEATURE, CENTURION_REPORT_ID, CENTURION_REPORT_LENGTH,
         HIDPP_DIRECT_DEVICE_INDEX, HIDPP_LONG_REPORT_ID, HIDPP_LONG_REPORT_LENGTH, HeadsetPresence,
         HidPresenceProfile, InitialQuery,
     };
@@ -80,60 +112,98 @@ mod windows {
 
     #[derive(Debug)]
     enum HidppReply {
-        Response([u8; HIDPP_LONG_REPORT_LENGTH]),
+        /// The parameters after the feature index and function.
+        Response(Vec<u8>),
         Error(u8),
+    }
+
+    /// HID++ long reports, or Centurion frames that carry the same messages to a receiver address.
+    #[derive(Debug, Clone, Copy)]
+    enum Framing {
+        HidppLong,
+        Centurion { device_address: u8 },
+    }
+
+    impl Framing {
+        fn of(query: InitialQuery) -> Self {
+            match query {
+                InitialQuery::HidppAdcMeasurement { .. } => Self::HidppLong,
+                InitialQuery::CenturionBridgeConnection { device_address } => {
+                    Self::Centurion { device_address }
+                }
+            }
+        }
+
+        fn report_length(self) -> usize {
+            match self {
+                Self::HidppLong => HIDPP_LONG_REPORT_LENGTH,
+                Self::Centurion { .. } => CENTURION_REPORT_LENGTH,
+            }
+        }
+
+        /// A function 0 request.
+        fn request(self, feature_index: u8, parameters: &[u8]) -> Vec<u8> {
+            let mut report = match self {
+                Self::HidppLong => vec![HIDPP_LONG_REPORT_ID, HIDPP_DIRECT_DEVICE_INDEX],
+                // The length counts the flags byte, feature index, function and parameters.
+                Self::Centurion { device_address } => vec![
+                    CENTURION_REPORT_ID,
+                    device_address,
+                    3 + parameters.len() as u8,
+                    0x00,
+                ],
+            };
+            report.extend_from_slice(&[feature_index, HIDPP_SOFTWARE_ID]);
+            report.extend_from_slice(parameters);
+            report.resize(self.report_length(), 0);
+            report
+        }
+
+        /// The message from the feature index on, if `bytes` is a complete frame of this kind.
+        fn message(self, bytes: &[u8]) -> Option<&[u8]> {
+            match (self, bytes) {
+                (Self::Centurion { .. }, _) => super::centurion_message(bytes),
+                (
+                    Self::HidppLong,
+                    [
+                        HIDPP_LONG_REPORT_ID,
+                        HIDPP_DIRECT_DEVICE_INDEX,
+                        message @ ..,
+                    ],
+                ) if bytes.len() == HIDPP_LONG_REPORT_LENGTH => Some(message),
+                _ => None,
+            }
+        }
     }
 
     struct HidppReader<'a, D> {
         device: &'a mut D,
         profile: HidPresenceProfile,
+        framing: Framing,
         state: &'a AtomicU8,
         on_change: &'a Arc<dyn Fn() + Send + Sync>,
         discovered_index: Option<u8>,
     }
 
-    fn make_hidpp_request(
-        feature_index: u8,
-        parameters: [u8; 3],
-    ) -> [u8; HIDPP_LONG_REPORT_LENGTH] {
-        let mut report = [0; HIDPP_LONG_REPORT_LENGTH];
-        report[..7].copy_from_slice(&[
-            HIDPP_LONG_REPORT_ID,
-            HIDPP_DIRECT_DEVICE_INDEX,
-            feature_index,
-            HIDPP_SOFTWARE_ID,
-            parameters[0],
-            parameters[1],
-            parameters[2],
-        ]);
-        report
-    }
-
-    fn parse_hidpp_reply(bytes: &[u8], feature_index: u8) -> Option<HidppReply> {
-        if bytes.len() != HIDPP_LONG_REPORT_LENGTH
-            || bytes[0] != HIDPP_LONG_REPORT_ID
-            || bytes[1] != HIDPP_DIRECT_DEVICE_INDEX
-        {
-            return None;
+    fn parse_hidpp_reply(framing: Framing, bytes: &[u8], feature_index: u8) -> Option<HidppReply> {
+        match framing.message(bytes)? {
+            [index, HIDPP_SOFTWARE_ID, response @ ..] if *index == feature_index => {
+                Some(HidppReply::Response(response.to_vec()))
+            }
+            [0xff, index, HIDPP_SOFTWARE_ID, code, ..] if *index == feature_index => {
+                Some(HidppReply::Error(*code))
+            }
+            _ => None,
         }
-        if bytes[2] == feature_index && bytes[3] == HIDPP_SOFTWARE_ID {
-            let mut response = [0; HIDPP_LONG_REPORT_LENGTH];
-            response.copy_from_slice(bytes);
-            return Some(HidppReply::Response(response));
-        }
-        if bytes[2] == 0xff && bytes[3] == feature_index && bytes[4] == HIDPP_SOFTWARE_ID {
-            return Some(HidppReply::Error(bytes[5]));
-        }
-        None
     }
 
     impl<D: AsyncHidRead + AsyncHidWrite> HidppReader<'_, D> {
         async fn exchange(
             &mut self,
             feature_index: u8,
-            parameters: [u8; 3],
+            parameters: &[u8],
         ) -> anyhow::Result<HidppReply> {
-            let request = make_hidpp_request(feature_index, parameters);
+            let request = self.framing.request(feature_index, parameters);
             // The write is timed too: a stalled one would block the query forever.
             // A read abandoned here is picked up by the next one, so no report is lost.
             let reply = async {
@@ -142,7 +212,7 @@ mod windows {
             };
             future::or(reply, async {
                 Timer::after(REPLY_TIMEOUT).await;
-                anyhow::bail!("No HID++ reply to feature {feature_index:#04x}")
+                anyhow::bail!("No reply to feature {feature_index:#04x}")
             })
             .await
         }
@@ -156,7 +226,7 @@ mod windows {
                 if let Some(next) = (self.profile.decode)(bytes, self.discovered_index) {
                     publish(self.profile.model, self.state, next, self.on_change);
                 }
-                if let Some(reply) = parse_hidpp_reply(bytes, feature_index) {
+                if let Some(reply) = parse_hidpp_reply(self.framing, bytes, feature_index) {
                     return Ok(reply);
                 }
             }
@@ -167,30 +237,56 @@ mod windows {
         query: InitialQuery,
         reader: &mut HidppReader<'_, impl AsyncHidRead + AsyncHidWrite>,
     ) -> anyhow::Result<HeadsetPresence> {
-        let InitialQuery::HidppAdcMeasurement {
-            feature_id,
-            unavailable_error,
-        } = query;
-        let feature_lookup = match reader
-            .exchange(0, [(feature_id >> 8) as u8, feature_id as u8, 0])
-            .await?
-        {
-            HidppReply::Response(report) => report,
+        match query {
+            InitialQuery::HidppAdcMeasurement {
+                feature_id,
+                unavailable_error,
+            } => {
+                let feature_index = find_feature(reader, feature_id).await?;
+                decode_adc_reply(
+                    unavailable_error,
+                    reader.exchange(feature_index, &[]).await?,
+                )
+            }
+            InitialQuery::CenturionBridgeConnection { .. } => {
+                let bridge_index = find_feature(reader, CENTURION_BRIDGE_FEATURE).await?;
+                decode_bridge_reply(reader.exchange(bridge_index, &[]).await?)
+            }
+        }
+    }
+
+    /// Looks the feature up with ROOT.GetFeature and keeps its index for status events.
+    async fn find_feature(
+        reader: &mut HidppReader<'_, impl AsyncHidRead + AsyncHidWrite>,
+        feature_id: u16,
+    ) -> anyhow::Result<u8> {
+        let feature_index = match reader.exchange(0, &feature_id.to_be_bytes()).await? {
+            HidppReply::Response(response) => *response
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("Empty reply to the feature lookup"))?,
             HidppReply::Error(code) => {
-                anyhow::bail!("HID++ feature lookup failed with error {code:#04x}")
+                anyhow::bail!("Feature lookup failed with error {code:#04x}")
             }
         };
-        let feature_index = feature_lookup[4];
         anyhow::ensure!(
             feature_index != 0,
-            "ADC feature {feature_id:#06x} is not exposed"
+            "Feature {feature_id:#06x} is not exposed"
         );
         reader.discovered_index = Some(feature_index);
+        Ok(feature_index)
+    }
 
-        decode_adc_reply(
-            unavailable_error,
-            reader.exchange(feature_index, [0; 3]).await?,
-        )
+    /// Bridge function 0 answers `03 e8`, then the same two bytes as its connection event.
+    fn decode_bridge_reply(reply: HidppReply) -> anyhow::Result<HeadsetPresence> {
+        match reply {
+            HidppReply::Response(response) => match response[..] {
+                [_, _, high, low, ..] => Ok(super::decode_bridge_connection([high, low])),
+                _ => anyhow::bail!("Short Centurion bridge reply: {response:02x?}"),
+            },
+            HidppReply::Error(code) => {
+                anyhow::bail!("Centurion bridge query failed with error {code:#04x}")
+            }
+        }
     }
 
     fn decode_adc_reply(
@@ -198,7 +294,10 @@ mod windows {
         reply: HidppReply,
     ) -> anyhow::Result<HeadsetPresence> {
         match reply {
-            HidppReply::Response(report) => Ok(super::decode_adc_flags(report[6])),
+            HidppReply::Response(response) => match response[..] {
+                [_, _, flags, ..] => Ok(super::decode_adc_flags(flags)),
+                _ => anyhow::bail!("Short HID++ ADC measurement reply: {response:02x?}"),
+            },
             HidppReply::Error(code) if code == unavailable_error => {
                 Ok(HeadsetPresence::Unavailable)
             }
@@ -367,17 +466,31 @@ mod windows {
     ) -> anyhow::Result<()> {
         // The Win32 backend enumerates and opens synchronously.
         let mut device = smol::unblock(move || smol::block_on(open(profile))).await?;
+        listen_on(profile, &mut device, &state, &on_change, &query_done).await
+    }
+
+    async fn listen_on(
+        profile: HidPresenceProfile,
+        device: &mut (impl AsyncHidRead + AsyncHidWrite),
+        state: &AtomicU8,
+        on_change: &Arc<dyn Fn() + Send + Sync>,
+        query_done: &Sender<()>,
+    ) -> anyhow::Result<()> {
         let mut feature_index = None;
         if let Some(query) = profile.initial_query {
             let mut reader = HidppReader {
-                device: &mut device,
+                device: &mut *device,
                 profile,
-                state: &state,
-                on_change: &on_change,
+                framing: Framing::of(query),
+                state,
+                on_change,
                 discovered_index: None,
             };
             match query_initial_state(query, &mut reader).await {
-                Ok(initial_state) => publish(profile.model, &state, initial_state, &on_change),
+                Ok(initial_state) => publish(profile.model, state, initial_state, on_change),
+                // Status events can't be read without the index, so reconnect and look it up
+                // again; Solaar notes that some receivers stay silent until the headset is on.
+                Err(error) if reader.discovered_index.is_none() => return Err(error),
                 Err(error) => {
                     log::warn!("Cannot query initial {} state: {error:#}", profile.model);
                 }
@@ -387,7 +500,7 @@ mod windows {
         }
         log::info!("Listening for {} status events", profile.model);
         // After the status query on connect, monitoring only reads input reports.
-        observe_reports(profile, &mut device, &state, &on_change, feature_index).await
+        observe_reports(profile, device, state, on_change, feature_index).await
     }
 
     // Shared by every protocol adapter and exercised with synthetic reports and
@@ -422,7 +535,7 @@ mod windows {
 
     #[cfg(test)]
     mod tests {
-        use super::super::devices::{A50X_PROFILE, G533_PROFILE};
+        use super::super::devices::{A50X_PROFILE, G533_PROFILE, PRO_X3_PROFILE};
         use super::*;
         use async_hid::{HidError, HidResult};
         use std::assert_matches;
@@ -692,7 +805,9 @@ mod windows {
 
         #[test]
         fn hidpp_requests_and_replies_use_the_long_report_format() {
-            let request = make_hidpp_request(0, [0x1f, 0x20, 0]);
+            let framing = Framing::HidppLong;
+            let request = framing.request(0, &[0x1f, 0x20]);
+            assert_eq!(request.len(), HIDPP_LONG_REPORT_LENGTH);
             assert_eq!(
                 &request[..7],
                 &[0x11, 0xff, 0, HIDPP_SOFTWARE_ID, 0x1f, 0x20, 0]
@@ -701,21 +816,82 @@ mod windows {
             let mut response = [0; HIDPP_LONG_REPORT_LENGTH];
             response[..7].copy_from_slice(&[0x11, 0xff, 7, HIDPP_SOFTWARE_ID, 0x01, 0, 0x01]);
             assert_matches!(
-                parse_hidpp_reply(&response, 7),
-                Some(HidppReply::Response(_))
+                parse_hidpp_reply(framing, &response, 7),
+                Some(HidppReply::Response(parameters)) if parameters[..3] == [0x01, 0, 0x01]
             );
 
             let mut error = [0; HIDPP_LONG_REPORT_LENGTH];
             error[..6].copy_from_slice(&[0x11, 0xff, 0xff, 7, HIDPP_SOFTWARE_ID, 0x05]);
-            assert_matches!(parse_hidpp_reply(&error, 7), Some(HidppReply::Error(0x05)));
-            assert!(parse_hidpp_reply(&error[..19], 7).is_none());
-            assert!(parse_hidpp_reply(&response, 8).is_none());
+            assert_matches!(
+                parse_hidpp_reply(framing, &error, 7),
+                Some(HidppReply::Error(0x05))
+            );
+            assert!(parse_hidpp_reply(framing, &error[..19], 7).is_none());
+            assert!(parse_hidpp_reply(framing, &response, 8).is_none());
+        }
+
+        fn centurion_frame(bytes: &[u8]) -> Vec<u8> {
+            let mut frame = vec![0; CENTURION_REPORT_LENGTH];
+            frame[..bytes.len()].copy_from_slice(bytes);
+            frame
+        }
+
+        #[test]
+        fn centurion_requests_and_replies_match_frames_captured_on_a_pro_x3() {
+            let framing = Framing::Centurion {
+                device_address: 0x23,
+            };
+            let lookup = framing.request(0, &[0x00, 0x03]);
+            assert_eq!(lookup.len(), CENTURION_REPORT_LENGTH);
+            assert_eq!(
+                lookup[..8],
+                [0x50, 0x23, 0x05, 0x00, 0x00, HIDPP_SOFTWARE_ID, 0x00, 0x03]
+            );
+            assert!(lookup[8..].iter().all(|&byte| byte == 0));
+            assert_eq!(
+                framing.request(3, &[])[..6],
+                [0x50, 0x23, 0x03, 0x00, 0x03, HIDPP_SOFTWARE_ID]
+            );
+
+            // The length byte ends the message; the padding after it is not part of the reply.
+            let reply = centurion_frame(&[0x50, 0x23, 0x08, 0x00, 3, 0x0b, 0x03, 0xe8, 0, 1, 1]);
+            assert_matches!(
+                parse_hidpp_reply(framing, &reply, 3),
+                Some(HidppReply::Response(parameters)) if parameters == [0x03, 0xe8, 0, 1, 1]
+            );
+            let error = centurion_frame(&[0x50, 0x23, 0x05, 0x00, 0xff, 3, 0x0b, 0x04]);
+            assert_matches!(
+                parse_hidpp_reply(framing, &error, 3),
+                Some(HidppReply::Error(0x04))
+            );
+            // Another client's reply (software ID 7), a fragment, a short read.
+            for ignored in [
+                centurion_frame(&[0x50, 0x23, 0x08, 0x00, 3, 0x07, 0x03, 0xe8, 0, 1, 1]),
+                centurion_frame(&[0x50, 0x23, 0x08, 0x01, 3, 0x0b, 0x03, 0xe8, 0, 1, 1]),
+                reply[..20].to_vec(),
+            ] {
+                assert!(parse_hidpp_reply(framing, &ignored, 3).is_none());
+            }
+        }
+
+        #[test]
+        fn a_short_bridge_reply_fails_the_query_instead_of_reading_padding() {
+            let empty = centurion_frame(&[0x50, 0x23, 0x03, 0x00, 3, 0x0b]);
+            let reply = parse_hidpp_reply(
+                Framing::Centurion {
+                    device_address: 0x23,
+                },
+                &empty,
+                3,
+            )
+            .unwrap();
+            assert!(decode_bridge_reply(reply).is_err());
         }
 
         #[test]
         fn initial_adc_response_and_unavailable_error_set_presence() {
-            let mut response = [0; HIDPP_LONG_REPORT_LENGTH];
-            response[6] = 0x01;
+            let mut response = vec![0; 16];
+            response[2] = 0x01;
             assert_eq!(
                 decode_adc_reply(0x05, HidppReply::Response(response)).unwrap(),
                 HeadsetPresence::Available
@@ -738,27 +914,99 @@ mod windows {
         fn run_query(
             replies: Vec<HidResult<Vec<u8>>>,
         ) -> (anyhow::Result<HeadsetPresence>, Vec<Vec<u8>>, Option<u8>) {
-            run_query_on(FakeDevice::replying(replies))
+            run_query_on(G533_PROFILE, FakeDevice::replying(replies))
         }
 
         fn run_query_on(
+            profile: HidPresenceProfile,
             mut device: FakeDevice,
         ) -> (anyhow::Result<HeadsetPresence>, Vec<Vec<u8>>, Option<u8>) {
             let state = AtomicU8::new(HeadsetPresence::Unknown as u8);
             let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let query = profile.initial_query.unwrap();
             let mut reader = HidppReader {
                 device: &mut device,
-                profile: G533_PROFILE,
+                profile,
+                framing: Framing::of(query),
                 state: &state,
                 on_change: &callback,
                 discovered_index: None,
             };
-            let result = smol::block_on(query_initial_state(
-                G533_PROFILE.initial_query.unwrap(),
-                &mut reader,
-            ));
+            let result = smol::block_on(query_initial_state(query, &mut reader));
             let discovered = reader.discovered_index;
             (result, device.written, discovered)
+        }
+
+        #[test]
+        fn pro_x3_query_reads_the_bridge_connection_state_captured_in_each_power_state() {
+            for (state, expected) in [
+                (0x00, HeadsetPresence::Unavailable),
+                (0x01, HeadsetPresence::Available),
+            ] {
+                let (result, written, discovered) = run_query_on(
+                    PRO_X3_PROFILE,
+                    FakeDevice::replying([
+                        // Another client's bridge acknowledgement is not our reply.
+                        Ok(centurion_frame(&[0x50, 0x23, 0x03, 0x00, 3, 0x17])),
+                        Ok(centurion_frame(&[0x50, 0x23, 0x06, 0x00, 0, 0x0b, 3, 0, 1])),
+                        Ok(centurion_frame(&[
+                            0x50, 0x23, 0x08, 0x00, 3, 0x0b, 0x03, 0xe8, 0, state, 1,
+                        ])),
+                    ]),
+                );
+                assert_eq!(result.unwrap(), expected);
+                assert_eq!(discovered, Some(3));
+                assert_eq!(
+                    written[0][..8],
+                    [0x50, 0x23, 0x05, 0x00, 0, 0x0b, 0x00, 0x03]
+                );
+                assert_eq!(written[1][..6], [0x50, 0x23, 0x03, 0x00, 3, 0x0b]);
+            }
+        }
+
+        /// Runs `listen_on` until it returns, or for a while past the reply timeout; returns
+        /// its result (None while still listening) and the last published state.
+        fn run_listen_on(
+            profile: HidPresenceProfile,
+            mut device: FakeDevice,
+        ) -> (Option<anyhow::Result<()>>, u8) {
+            let state = AtomicU8::new(HeadsetPresence::Unknown as u8);
+            let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let (query_done, _query_finished) = channel::bounded(1);
+            let result = smol::block_on(future::or(
+                async {
+                    Some(listen_on(profile, &mut device, &state, &callback, &query_done).await)
+                },
+                async {
+                    Timer::after(REPLY_TIMEOUT + Duration::from_millis(500)).await;
+                    None
+                },
+            ));
+            (result, state.into_inner())
+        }
+
+        #[test]
+        fn a_silent_receiver_ends_listening_so_the_lookup_is_retried() {
+            let (result, _) = run_listen_on(PRO_X3_PROFILE, FakeDevice::default());
+            assert!(result.unwrap().is_err());
+        }
+
+        #[test]
+        fn a_failed_status_read_after_the_lookup_keeps_listening_for_events() {
+            let (result, state) = run_listen_on(
+                PRO_X3_PROFILE,
+                FakeDevice::replying([
+                    Ok(centurion_frame(&[0x50, 0x23, 0x06, 0x00, 0, 0x0b, 3, 0, 1])),
+                    Ok(centurion_frame(&[
+                        0x50, 0x23, 0x05, 0x00, 0xff, 3, 0x0b, 0x04,
+                    ])),
+                    Ok(centurion_frame(&[
+                        0x50, 0x23, 0x05, 0x00, 3, 0x00, 0x00, 0x01,
+                    ])),
+                ]),
+            );
+            assert!(result.is_none());
+            assert_eq!(state, HeadsetPresence::Available as u8);
         }
 
         #[test]
@@ -801,10 +1049,13 @@ mod windows {
             // Fails rather than hangs if the write ever escapes the timeout again.
             let (result, written, _) = smol::block_on(future::or(
                 smol::unblock(|| {
-                    run_query_on(FakeDevice {
-                        stall_writes: true,
-                        ..FakeDevice::default()
-                    })
+                    run_query_on(
+                        G533_PROFILE,
+                        FakeDevice {
+                            stall_writes: true,
+                            ..FakeDevice::default()
+                        },
+                    )
                 }),
                 async {
                     Timer::after(REPLY_TIMEOUT * 3).await;

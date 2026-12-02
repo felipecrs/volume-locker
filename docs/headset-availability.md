@@ -6,11 +6,12 @@ Some wireless receivers keep their Windows audio endpoint active while the heads
 
 ## Supported headsets
 
-| Device        | USB VID:PID | Observed signal                    | Startup status query                |
-| ------------- | ----------- | ---------------------------------- | ----------------------------------- |
-| Astro A50 X   | `046d:0b0b` | Power-state HID reports            | None                                |
-| Logitech G533 | `046d:0a66` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
-| Logitech G733 | `046d:0ab5` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
+| Device                     | USB VID:PID | Observed signal                    | Startup status query                |
+| -------------------------- | ----------- | ---------------------------------- | ----------------------------------- |
+| Astro A50 X                | `046d:0b0b` | Power-state HID reports            | None                                |
+| Logitech G533              | `046d:0a66` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
+| Logitech G733              | `046d:0ab5` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
+| Logitech PRO X3 LIGHTSPEED | `046d:0b45` | Receiver bridge connection events  | Receiver bridge connection state    |
 
 ## How the state changes
 
@@ -24,12 +25,12 @@ The state starts as Unknown. It changes when a status query succeeds or a valid 
 
 - **Status query:** read-only, and runs each time the monitor connects to the device. A failed query does not mean Unavailable, unless it returns the error a profile maps to Unavailable.
 - **Monitor failure:** resets the state to Unknown.
-- **Feature index:** some devices assign status events a feature index that only the startup query can discover. If that lookup fails, their status events are ignored and the state stays Unknown until the monitor reconnects.
+- **Feature index:** some devices assign status events a feature index that only the startup query can discover. If that lookup fails, the state stays Unknown and the monitor reconnects to look it up again.
 - **Limits:** a link-loss report may not distinguish power-off from out-of-range or interference, and detection may vary by firmware.
 
 ## Adding a headset
 
-Device profiles and the model registry are in [`src/audio/presence/devices.rs`](../src/audio/presence/devices.rs). A new headset should not need changes to the monitor worker, Windows backend, or diagnostic example.
+Device profiles and the model registry are in [`src/audio/presence/devices.rs`](../src/audio/presence/devices.rs). A new headset should not need changes to the monitor worker, Windows backend, or diagnostic example, unless it uses a new report framing.
 
 1. Capture real available and unavailable HID events for the exact model. Battery, mute, silence, or a successful receiver request alone do not prove the headset is available.
 2. Add its profile to `PROFILES` in `devices.rs`. Reuse a decoder, or add one that ignores unrelated reports and maps ambiguous values to Unknown.
