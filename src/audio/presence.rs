@@ -60,7 +60,9 @@ fn decode_adc_flags(flags: u8) -> HeadsetPresence {
     }
 }
 
-/// The bridge reports `00 00` with no headset linked to the receiver and `00 01` with one.
+/// Solaar reads these bytes as a connection type nibble and a 12-bit count of linked devices.
+/// This receiver sends `00 00` with the headset off and `00 01` with it on; other values are
+/// unseen, so they stay Unknown.
 fn decode_bridge_connection(state: [u8; 2]) -> HeadsetPresence {
     match state {
         [0x00, 0x00] => HeadsetPresence::Unavailable,
@@ -209,7 +211,7 @@ mod windows {
             };
             future::or(reply, async {
                 Timer::after(REPLY_TIMEOUT).await;
-                anyhow::bail!("No HID++ reply to feature {feature_index:#04x}")
+                anyhow::bail!("No reply to feature {feature_index:#04x}")
             })
             .await
         }
@@ -262,7 +264,7 @@ mod windows {
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("Empty reply to the feature lookup"))?,
             HidppReply::Error(code) => {
-                anyhow::bail!("HID++ feature lookup failed with error {code:#04x}")
+                anyhow::bail!("Feature lookup failed with error {code:#04x}")
             }
         };
         anyhow::ensure!(
@@ -273,7 +275,7 @@ mod windows {
         Ok(feature_index)
     }
 
-    /// Bridge function 0 answers `03 e8`, then the same state bytes as its connection event.
+    /// Bridge function 0 answers `03 e8`, then the same two bytes as its connection event.
     fn decode_bridge_reply(reply: HidppReply) -> anyhow::Result<HeadsetPresence> {
         match reply {
             HidppReply::Response(response) => match response[..] {
@@ -291,7 +293,10 @@ mod windows {
         reply: HidppReply,
     ) -> anyhow::Result<HeadsetPresence> {
         match reply {
-            HidppReply::Response(response) => Ok(super::decode_adc_flags(response[2])),
+            HidppReply::Response(response) => match response[..] {
+                [_, _, flags, ..] => Ok(super::decode_adc_flags(flags)),
+                _ => anyhow::bail!("Short HID++ ADC measurement reply: {response:02x?}"),
+            },
             HidppReply::Error(code) if code == unavailable_error => {
                 Ok(HeadsetPresence::Unavailable)
             }

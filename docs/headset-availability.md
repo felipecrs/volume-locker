@@ -30,7 +30,7 @@ The state starts as Unknown. It changes when a status query succeeds or a valid 
 
 ## Adding a headset
 
-Device profiles and the model registry are in [`src/audio/presence/devices.rs`](../src/audio/presence/devices.rs). A new headset should not need changes to the monitor worker, Windows backend, or diagnostic example.
+Device profiles and the model registry are in [`src/audio/presence/devices.rs`](../src/audio/presence/devices.rs). A new headset should not need changes to the monitor worker, Windows backend, or diagnostic example, unless it uses a new report framing.
 
 1. Capture real available and unavailable HID events for the exact model. Battery, mute, silence, or a successful receiver request alone do not prove the headset is available.
 2. Add its profile to `PROFILES` in `devices.rs`. Reuse a decoder, or add one that ignores unrelated reports and maps ambiguous values to Unknown.

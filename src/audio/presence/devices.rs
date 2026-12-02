@@ -52,6 +52,8 @@ pub const PRO_X3_PROFILE: HidPresenceProfile = HidPresenceProfile {
     report_length: CENTURION_REPORT_LENGTH,
     decode: decode_bridge_connection_event,
     initial_query: Some(InitialQuery::CenturionBridgeConnection {
+        // Undocumented: this receiver answered only at 0x23 when probed, and Solaar's probe
+        // finds 0x23 on the G522 too.
         device_address: 0x23,
     }),
 };
@@ -97,7 +99,7 @@ fn decode_bridge_connection_event(
     bridge_index: Option<u8>,
 ) -> Option<HeadsetPresence> {
     let bridge_index = bridge_index?;
-    // Solaar documents that linked-device details may follow the two state bytes.
+    // Solaar expects linked-device descriptors to follow the two bytes.
     match centurion_message(report)? {
         [index, 0x00, high, low, ..] if *index == bridge_index => {
             Some(decode_bridge_connection([*high, *low]))
