@@ -27,7 +27,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
-auto-launch = "0.6.0"
+auto-launch = "0.6.1"
 dunce = "1.0.5"
 i18n-embed = { version = "0.16.0", features = ["fluent-system"] }
 i18n-embed-fl = "0.10.1"
