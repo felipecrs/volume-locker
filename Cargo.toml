@@ -39,7 +39,7 @@ regex-lite = "0.1.9"
 rust-embed = "8.14.0"
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 simplelog = "0.12.2"
 smol = "2.0.2"
 
