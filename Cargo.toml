@@ -45,7 +45,7 @@ smol = "2.0.2"
 
 tao = "0.38.0"
 tray-icon = "0.27.0"
-ureq = { version = "3.5.2", default-features = false, features = [
+ureq = { version = "3.6.0", default-features = false, features = [
 	"native-tls",
 ] }
 # TODO: switch to the crates.io release once async-hid 0.6.0 is published (https://github.com/felipecrs/volume-locker/issues/200)
