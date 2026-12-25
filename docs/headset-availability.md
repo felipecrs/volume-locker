@@ -12,6 +12,7 @@ Some wireless receivers keep their Windows audio endpoint active while the heads
 | Logitech G533              | `046d:0a66` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
 | Logitech G733              | `046d:0ab5` | ADC-measurement wireless-link flag | ADC; error `0x05` means Unavailable |
 | Logitech PRO X3 LIGHTSPEED | `046d:0b45` | Receiver bridge connection events  | Receiver bridge connection state    |
+| SteelSeries Arctis Nova Pro Wireless X | `1038:12e5` | Battery status HID reports | None |
 
 ## How the state changes
 

@@ -58,8 +58,24 @@ pub const PRO_X3_PROFILE: HidPresenceProfile = HidPresenceProfile {
     }),
 };
 
-pub const PROFILES: &[HidPresenceProfile] =
-    &[A50X_PROFILE, G533_PROFILE, G733_PROFILE, PRO_X3_PROFILE];
+pub const NOVA_PRO_X_PROFILE: HidPresenceProfile = HidPresenceProfile {
+    model: "novaprox",
+    vendor_id: 0x1038,
+    product_id: 0x12e5,
+    usage_page: 0xff00,
+    usage: 0x0001,
+    report_length: 64,
+    decode: |report, _| decode_nova_pro_x_report(report),
+    initial_query: None,
+};
+
+pub const PROFILES: &[HidPresenceProfile] = &[
+    A50X_PROFILE,
+    G533_PROFILE,
+    G733_PROFILE,
+    PRO_X3_PROFILE,
+    NOVA_PRO_X_PROFILE,
+];
 
 /// Observed on A50 X 046d:0b0b, firmware 1.3.21, during a real on/off cycle.
 /// Ignore chatmix (command 0x0a): its center value also appears during power-off.
@@ -104,6 +120,18 @@ fn decode_bridge_connection_event(
         [index, 0x00, high, low, ..] if *index == bridge_index => {
             Some(decode_bridge_connection([*high, *low]))
         }
+        _ => None,
+    }
+}
+
+/// Observed on Nova Pro Wireless X 1038:12e5 during a real off/on cycle.
+fn decode_nova_pro_x_report(report: &[u8]) -> Option<HeadsetPresence> {
+    match report {
+        [0x07, 0xb7, _, _, status, ..] => Some(match status {
+            0x01 => HeadsetPresence::Unavailable,
+            0x08 => HeadsetPresence::Available,
+            _ => HeadsetPresence::Unknown,
+        }),
         _ => None,
     }
 }
@@ -336,5 +364,19 @@ mod tests {
             (A50X_PROFILE.decode)(&[2, 12, 4, 0, 19, 0, 99], None),
             Some(HeadsetPresence::Unknown)
         );
+    }
+
+    #[test]
+    fn captured_nova_pro_x_power_transitions_are_distinct() {
+        let decode = NOVA_PRO_X_PROFILE.decode;
+        assert_eq!(
+            decode(&[0x07, 0xb7, 0x00, 0x08, 0x01], None),
+            Some(HeadsetPresence::Unavailable)
+        );
+        assert_eq!(
+            decode(&[0x07, 0xb7, 0x01, 0x08, 0x08], None),
+            Some(HeadsetPresence::Available)
+        );
+        assert_eq!(decode(&[0x07, 0xb5, 0x01, 0x00, 0x08], None), None);
     }
 }
